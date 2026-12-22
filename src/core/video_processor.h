@@ -112,7 +112,16 @@ public:
         const CropRectUv* cropUv = nullptr,
         uint32_t validSrcWidth = 0,
         uint32_t validSrcHeight = 0,
-        ID3D11Texture2D* srcUvTex = nullptr);
+        ID3D11Texture2D* srcUvTex = nullptr,
+        bool cacheInputView = true,
+        uint64_t contentSeq = 0);
+
+    // Reuses the last converted NV12/P010 pool surface via a single GPU CopyResource into a free slot
+    // when CFR mode repeats an unchanged frame (ZERO HLSL Compute Shader / ToneMap / Lanczos2 work!).
+    HRESULT TryReuseLastConverted(
+        uint64_t expectedSeq,
+        ID3D11Texture2D** outSurf,
+        size_t* outPoolIndex);
 
     void ReleasePoolSlot(size_t index);
 
@@ -160,6 +169,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> uvRtv; // R8G8_UNORM (NV12) or R16G16_UNORM (P010)
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> yUav;
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uvUav;
+        uint64_t contentSeq = 0;
     };
 
     struct CachedVpInput {
@@ -193,6 +203,7 @@ private:
     CachedVpInput m_vpInputCache[kViewCacheSize]{};
     CachedSrvEntry m_srvCache[kViewCacheSize * 2]{};
     uint64_t m_viewCacheTick = 0;
+    size_t m_lastConvertedSlot = static_cast<size_t>(-1);
 
     std::mutex m_hlslMutex;
     bool m_hlslReady = false;

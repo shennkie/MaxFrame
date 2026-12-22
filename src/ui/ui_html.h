@@ -4,7 +4,7 @@
 
 namespace zerocap {
 
-// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.4 WebView2 shell.
+// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.5 WebView2 shell.
 // - Zero external CDNs, zero telemetry, zero innerHTML with untrusted data (100% DOM textContent)
 // - Streamlined Studio layout: big video player on the left, calm Clips rail on the right,
 //   unified playback bar + direct one-click Slow-Mo strip, pop-out Trim & Discord/Share drawers
@@ -615,7 +615,7 @@ inline std::wstring GetZeroCapUiHtml() {
           </div>
           <span class="spacer"></span>
           <span id="audioModeBadge" class="audio-badge">Native Audio</span>
-          <button id="btnSfxFocus" class="btn active" title="Isolates crisp gunshots &amp; impacts while suppressing background noise in slow motion" onclick="toggleSfxFocus()">SFX Focus</button>
+          <button id="btnSfxFocus" class="btn" title="Optional: emphasizes gunshots &amp; impacts while gently lowering background ambience in slow motion" onclick="toggleSfxFocus()">SFX Focus</button>
           <div class="rel">
             <button id="btnSpeedTune" class="btn" onclick="togglePop('popSpeed')"><span id="speedReadout">1.00×</span> Tune ▾</button>
             <div id="popSpeed" class="popover pop-speed">
@@ -985,7 +985,7 @@ let selectedClipBytes = 0;
 let clipItems = [];
 let playbackSpeed = 1.0;
 let pitchMode = 'auto';
-let sfxFocus = true;
+let sfxFocus = false;
 let isMuted = false;
 let volLevel = 1.0;
 let loopTrim = false;
@@ -1185,7 +1185,7 @@ function save() {
 function applyPerfPreset(mode) {
   if (mode === 'gaming') {
     captureMode.value = 'dda';
-    nvencPreset.value = 'p4';
+    nvencPreset.value = 'p5';
     nvencTuning.value = 'hq';
     nvencMultipass.value = 'disabled';
     bFrames.value = 0;
@@ -1194,10 +1194,12 @@ function applyPerfPreset(mode) {
     spatialAq.checked = false;
     temporalAq.checked = false;
     temporalFilter.checked = false;
+    roiCompetitiveMode.checked = true;
+    tenBitSdr.checked = true;
     splitFrameAuto.checked = false;
     instantDiscordProxy.checked = false;
     hudEnabled.checked = false;
-    toast('Applied Zero-Latency Gaming (Pure NVENC ASIC, 0% 3D/CUDA, HUD Off)');
+    toast('Applied Zero-Latency Gaming (Pure ASIC P5, 10-bit SDR, ROI Focus, 0% CUDA)');
   } else {
     nvencPreset.value = 'p5';
     nvencTuning.value = 'hq';
@@ -1226,7 +1228,7 @@ function calcReplayEstMb() {
   const h = (outH > 0 && outH < primaryMon.height) ? outH : primaryMon.height;
   const scale = (w * h) / (3840 * 2160);
   const effCodec = (codec.value === 'auto') ? probedRecCodec : codec.value;
-  const base = effCodec === 'av1' ? 20000 : effCodec === 'hevc' ? 28000 : 50000;
+  const base = effCodec === 'av1' ? 32000 : effCodec === 'hevc' ? 40000 : 60000;
   const kbps = Number(bitrateKbps.value || 0) > 0
     ? Number(bitrateKbps.value)
     : Math.max(4000, Math.round(base * Math.pow(scale * (currentFps / 60), 0.85)));
@@ -1365,7 +1367,7 @@ function slowMoBadgeLabel() {
   if (!useWebAudio()) return 'Native Audio';
   if (pitchMode === 'deep') return 'Pure Varispeed';
   if (pitchMode === 'keep') return 'Natural Pitch';
-  if (playbackSpeed < 0.42) return sfxFocus ? 'Auto: Bullet-Time SFX' : 'Auto: Bullet-Time';
+  if (playbackSpeed < 0.42) return sfxFocus ? 'Auto: Bullet-Time SFX' : 'Auto: Cinema Slow-Mo';
   if (playbackSpeed < 0.70) return sfxFocus ? 'Auto: Action Slow-Mo' : 'Auto: Cinema Slow-Mo';
   return 'Auto: Clean Pitch';
 }
@@ -1925,7 +1927,7 @@ function applyState(m) {
   if (m.captureTargetLabel) setTxt(telTarget, m.captureTargetLabel);
   telTarget.classList.toggle('locked', Boolean(m.windowLocked || (m.activeGame && m.activeGame.length > 0)));
   if (m.activeEncoder) setTxt(telEnc, m.activeEncoder);
-  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.4'));
+  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.5'));
   setTxt(btnMicMute, m.micMuted ? 'Unmute Mic (Alt+M)' : 'Mute Mic (Alt+M)');
   if (pttBadge) {
     pttBadge.style.display = m.pttEnabled ? 'inline-block' : 'none';
@@ -2334,10 +2336,13 @@ async function runSmokeQa(clipLarge, clipRename) {
     checks.sampleLuma = sampleLuma;
     checks.largeAv1PlaySeekOk = (checks.videoWidth === 1920 && checks.videoHeight === 1080 && checks.duration >= 38 && sampleLuma > 20 && codecBanner.style.display !== 'flex');
 
-    // 4. Slow-Mo Real-Time AudioWorklet + Speed-Adaptive Auto Cinema + Gunshot/SFX Focus DSP Check
+    // 4. Slow-Mo Real-Time AudioWorklet + Natural Cinema Slow-Mo + Optional SFX Focus DSP Check
     checks.isSecureContext = Boolean(window.isSecureContext);
     isMuted = false;
     pitchMode = 'auto';
+    sfxFocus = false;
+    setSpeed(0.25);
+    const badgeDefault25 = audioModeBadge.textContent;
     sfxFocus = true;
     setSpeed(0.25);
     const badge25 = audioModeBadge.textContent;
@@ -2357,12 +2362,13 @@ async function runSmokeQa(clipLarge, clipRename) {
         waNode.port.postMessage({ type: 'qaMeasure', speed: 0.25 });
       });
     }
-    checks.slowMoBadges = [badge25, badge50, badge75];
+    checks.slowMoBadges = [badgeDefault25, badge25, badge50, badge75];
     checks.slowMoWavLoaded = Boolean(wavLoaded && waCache.frames > 48000);
     checks.dspQa = dspQa;
+    sfxFocus = false;
     setSpeed(1.0);
     const waOff = (audioModeBadge.textContent === 'Native Audio');
-    const badgesOk = (badge25 === 'Auto: Bullet-Time SFX' && badge50 === 'Auto: Action Slow-Mo' && badge75 === 'Auto: Clean Pitch' && waOff);
+    const badgesOk = (badgeDefault25 === 'Auto: Cinema Slow-Mo' && badge25 === 'Auto: Bullet-Time SFX' && badge50 === 'Auto: Action Slow-Mo' && badge75 === 'Auto: Clean Pitch' && waOff);
     const dspOk = Boolean(dspQa && dspQa.realRms > 0.03 && dspQa.realPeak <= 1.0 && dspQa.realMaxDiff < 0.12 &&
                           dspQa.shotPeakEnv > 0.75 && dspQa.avgAmbEnv < 0.15 && dspQa.onsetCount === 1 && dspQa.sfxIsolationDb > 10.0);
     checks.slowMoOk = Boolean(checks.isSecureContext && checks.audioWorkletActive && badgesOk && checks.slowMoWavLoaded && dspOk);

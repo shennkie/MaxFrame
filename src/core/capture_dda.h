@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -52,6 +53,28 @@ public:
         int64_t targetQpc,
         int64_t& outQpcTimestamp,
         uint64_t& outFrameSeq);
+
+    struct DirectConvertedFrame {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> surface;
+        size_t poolIndex = 0;
+        int64_t qpcTimestamp = 0;
+        uint64_t sequence = 0;
+        bool valid = false;
+    };
+    using DirectConvertCallback = std::function<HRESULT(
+        ID3D11Texture2D* srcTex,
+        uint32_t width,
+        uint32_t height,
+        DXGI_FORMAT fmt,
+        uint64_t seq,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& outSurf,
+        size_t& outPoolIndex)>;
+    using DirectReleaseCallback = std::function<void(size_t poolIndex)>;
+
+    void SetDirectConverter(DirectConvertCallback convertCb, DirectReleaseCallback releaseCb);
+    void ClearDirectConverter();
+    bool AcquireDirectConverted(DirectConvertedFrame& outFrame);
+    uint64_t DirectConvertedCount() const { return m_directConvertedCount.load(std::memory_order_acquire); }
 
     bool AcquireLatestTexture(
         int64_t targetQpc,
@@ -109,6 +132,10 @@ private:
     bool m_lastDesktopFresh = false;
 
     std::mutex m_mutex;
+    DirectConvertCallback m_directConvertCb;
+    DirectReleaseCallback m_directReleaseCb;
+    DirectConvertedFrame m_directReady{};
+    std::atomic<uint64_t> m_directConvertedCount{0};
     FrameSlot m_ring[kRingSize]{};
     size_t m_writeIndex = 0;
     uint64_t m_nextSequence = 1;

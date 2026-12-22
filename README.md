@@ -6,12 +6,12 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 
 ---
 
-## Highlights (v0.7.4)
+## Highlights (v0.7.5)
 
 - **Zero In-Game Latency & 100% Anti-Cheat Safe**
   - Zero DLL injection, zero API hooking, zero kernel drivers (safe for Easy Anti-Cheat, Riot Vanguard, BattlEye, FACEIT).
-  - Pure fixed-function **NVENC 13.1 ASIC** defaults (`P4`, `HQ`, 1-Pass, `0%` CUDA/3D contention, `B-Frames=0`, `Lookahead=0`), WDDM GPU Priority `0`, MMCSS `"Capture"`, and Windows 11 Hybrid-Core **EcoQoS** for background writers.
-  - Zero-latency **DXGI DDA** direct scanout + Win11 **WGC** fallback; Screen Overlay HUD disabled by default so Hardware Independent Flip / G-SYNC stay undisturbed.
+  - Pure fixed-function **NVENC 13.1 ASIC** defaults (`P5`, `HQ`, 1-Pass, `10-bit AV1 SDR`, `Competitive ROI QP-Delta`, `0%` CUDA/3D contention, `B-Frames=0`, `Lookahead=0`), zero-polling event-driven async drain, WDDM GPU Priority `0`, MMCSS `"Capture"`, and Windows 11 Hybrid-Core **EcoQoS** for background writers.
+  - Direct-to-shader zero-copy **DXGI DDA** capture + unchanged-frame CFR surface reuse + Win11 **WGC** fallback; Screen Overlay HUD disabled by default so Hardware Independent Flip / G-SYNC stay undisturbed.
   - Ultra-light idle tray footprint: **~7 ms** cold start and **~13 MB** working set (WebView2 created on demand and suspended via `TrySuspend()` when minimized).
 - **Zero-Wear RAM Ring Buffer (Default) + Optional SSD Disk Cache**
   - Holds compressed NVENC replay packets in RAM (`0 MB/hr` SSD writes, `< 1 ms` save snapshots) for up to 20–60 minute replay windows.
@@ -53,7 +53,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-.\packaging\build_portable.ps1 -Version 0.7.4
+.\packaging\build_portable.ps1 -Version 0.7.5
 ```
 
 ### Automated Verification Suites
@@ -70,4 +70,4 @@ cmake --build build --parallel
 
 Place an empty `portable.flag` file beside `MaxFrame.exe` to store all settings in `.\Data`, clips in `.\Clips`, and temporary SSD replay cache segments in `.\Data\ReplayCache`.
 
-> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.4.
+> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.5.

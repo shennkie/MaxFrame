@@ -249,11 +249,11 @@ uint32_t ComputeDefaultBitrateKbps(
     uint32_t height,
     uint32_t fpsNum,
     uint32_t fpsDen) {
-    double baseline4k60 = 30000.0;
+    double baseline4k60 = 40000.0;
     switch (codec) {
-        case VideoCodec::Av1:  baseline4k60 = 20000.0; break;
-        case VideoCodec::Hevc: baseline4k60 = 28000.0; break;
-        case VideoCodec::H264: baseline4k60 = 50000.0; break;
+        case VideoCodec::Av1:  baseline4k60 = 32000.0; break;
+        case VideoCodec::Hevc: baseline4k60 = 40000.0; break;
+        case VideoCodec::H264: baseline4k60 = 60000.0; break;
     }
     const double pixels = static_cast<double>(width) * static_cast<double>(height);
     const double refPixels = 3840.0 * 2160.0;
@@ -370,7 +370,44 @@ struct NvencEncoder::Impl {
     bool outEventRegistered[kOutputRingSize]{};
     HANDLE eosEvent = nullptr;
     bool eosEventRegistered = false;
+    HANDLE wakeEvent = nullptr;
     bool asyncMode = false;
+
+    // Zero-copy packet buffer recycler (eliminates 60-144/s heap alloc/free churn over long sessions).
+    struct PacketPool {
+        std::mutex mtx;
+        std::vector<std::vector<uint8_t>> freeBufs;
+    };
+    std::shared_ptr<PacketPool> packetPool = std::make_shared<PacketPool>();
+
+    std::shared_ptr<const std::vector<uint8_t>> AllocatePacketBytes(const uint8_t* src, size_t len) {
+        std::vector<uint8_t>* raw = nullptr;
+        if (packetPool) {
+            std::lock_guard<std::mutex> lock(packetPool->mtx);
+            if (!packetPool->freeBufs.empty()) {
+                raw = new std::vector<uint8_t>(std::move(packetPool->freeBufs.back()));
+                packetPool->freeBufs.pop_back();
+            }
+        }
+        if (!raw) raw = new std::vector<uint8_t>();
+        raw->assign(src, src + len);
+        std::weak_ptr<PacketPool> weakPool = packetPool;
+        return std::shared_ptr<const std::vector<uint8_t>>(raw, [weakPool](const std::vector<uint8_t>* p) {
+            auto* mutP = const_cast<std::vector<uint8_t>*>(p);
+            if (auto pool = weakPool.lock()) {
+                if (mutP->capacity() <= 512ULL * 1024ULL) {
+                    std::lock_guard<std::mutex> lock(pool->mtx);
+                    if (pool->freeBufs.size() < 24) {
+                        mutP->clear();
+                        pool->freeBufs.push_back(std::move(*mutP));
+                        delete mutP;
+                        return;
+                    }
+                }
+            }
+            delete mutP;
+        });
+    }
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -454,9 +491,9 @@ struct NvencEncoder::Impl {
             : lb.outputTimeStamp;
 
         if (lb.bitstreamSizeInBytes > 0 && lb.bitstreamBufferPtr) {
-            auto bytes = std::make_shared<std::vector<uint8_t>>(
+            auto bytes = AllocatePacketBytes(
                 static_cast<const uint8_t*>(lb.bitstreamBufferPtr),
-                static_cast<const uint8_t*>(lb.bitstreamBufferPtr) + lb.bitstreamSizeInBytes);
+                lb.bitstreamSizeInBytes);
 
             EncodedPacket pkt;
             pkt.data = std::move(bytes);
@@ -543,10 +580,39 @@ struct NvencEncoder::Impl {
 
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                if (asyncMode && !outQueue.empty() && !finishing && inQueue.empty() && !abort) {
-                    cv.wait_for(lock, std::chrono::milliseconds(2), [&]() {
-                        return abort || finishing || !inQueue.empty();
-                    });
+                if (asyncMode && wakeEvent) {
+                    // Event-driven zero-polling sleep: wakes immediately on new input, Finish()/abort,
+                    // OR the exact microsecond NVENC signals completion of the oldest in-flight output!
+                    while (!abort && inQueue.empty() && !finishing) {
+                        HANDLE frontEv = !outQueue.empty() ? outQueue.front().event : nullptr;
+                        lock.unlock();
+                        if (frontEv) {
+                            HANDLE hs[2] = { wakeEvent, frontEv };
+                            const DWORD wr = WaitForMultipleObjects(2, hs, FALSE, 5000);
+                            if (wr == WAIT_OBJECT_0 + 1) {
+                                // frontEv is auto-reset and was just consumed; lock & emit front directly!
+                                PendingOutput ready{};
+                                bool haveReady = false;
+                                {
+                                    std::lock_guard<std::mutex> ql(mutex);
+                                    if (!outQueue.empty() && outQueue.front().event == frontEv) {
+                                        ready = outQueue.front();
+                                        outQueue.pop_front();
+                                        haveReady = true;
+                                    }
+                                }
+                                if (haveReady) {
+                                    LockAndEmit(owner, ready);
+                                }
+                                drainReadyAsync(false);
+                            } else if (wr == WAIT_TIMEOUT) {
+                                drainReadyAsync(false);
+                            }
+                        } else {
+                            WaitForSingleObject(wakeEvent, INFINITE);
+                        }
+                        lock.lock();
+                    }
                 } else {
                     cv.wait(lock, [&]() {
                         return abort ||
@@ -1139,7 +1205,7 @@ HRESULT NvencEncoder::Initialize(
     }
     const size_t actualPoolSize = videoProcessor->PoolSize();
     m_impl->poolCapacity = actualPoolSize;
-    m_impl->outputRingCount = std::clamp<size_t>(actualPoolSize, 4u, Impl::kOutputRingSize);
+    m_impl->outputRingCount = std::clamp<size_t>(neededSlots, 4u, Impl::kOutputRingSize);
     m_impl->inFlightByPts.clear();
 
     for (size_t i = 0; i < actualPoolSize; ++i) {
@@ -1213,6 +1279,7 @@ HRESULT NvencEncoder::Initialize(
         }
         m_impl->eosEvent = h;
         m_impl->eosEventRegistered = true;
+        m_impl->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
 
     // AV1-ISOBMFF stores temporal units in display order (DTS == PTS, CTO == 0).
@@ -1278,6 +1345,7 @@ HRESULT NvencEncoder::SubmitGpuFrame(
         m_impl->inQueue.push_back({tex, poolIndex, pts100ns, duration100ns, forceIdr});
     }
     m_framesSubmitted.fetch_add(1, std::memory_order_release);
+    if (m_impl->wakeEvent) SetEvent(m_impl->wakeEvent);
     m_impl->cv.notify_one();
     return S_OK;
 }
@@ -1289,6 +1357,7 @@ void NvencEncoder::Finish() {
         if (!m_impl->running) return;
         m_impl->finishing = true;
     }
+    if (m_impl->wakeEvent) SetEvent(m_impl->wakeEvent);
     m_impl->cv.notify_all();
     if (m_impl->worker.joinable()) {
         m_impl->worker.join();
@@ -1343,6 +1412,10 @@ void NvencEncoder::Shutdown() {
     if (m_impl->eosEvent) {
         CloseHandle(m_impl->eosEvent);
         m_impl->eosEvent = nullptr;
+    }
+    if (m_impl->wakeEvent) {
+        CloseHandle(m_impl->wakeEvent);
+        m_impl->wakeEvent = nullptr;
     }
     m_impl->eosEventRegistered = false;
     m_impl->asyncMode = false;

@@ -854,6 +854,7 @@ HRESULT VideoProcessor::InitializeEx(
     std::lock_guard<std::mutex> lock(m_poolMutex);
     while (!m_freeSlots.empty()) m_freeSlots.pop();
     m_pool.clear();
+    m_lastConvertedSlot = static_cast<size_t>(-1);
 
     const bool isP010 = (m_outputFormat != VideoOutputFormat::Nv12);
     m_poolTexDesc = {};
@@ -965,6 +966,7 @@ void VideoProcessor::Shutdown() {
     std::lock_guard<std::mutex> lock(m_poolMutex);
     while (!m_freeSlots.empty()) m_freeSlots.pop();
     m_pool.clear();
+    m_lastConvertedSlot = static_cast<size_t>(-1);
     m_singleSliceCopy.Reset();
     m_rsNoCull.Reset();
     m_linearSampler.Reset();
@@ -1259,7 +1261,9 @@ HRESULT VideoProcessor::ConvertTexture(
     const CropRectUv* cropUv,
     uint32_t validSrcWidth,
     uint32_t validSrcHeight,
-    ID3D11Texture2D* srcUvTex) {
+    ID3D11Texture2D* srcUvTex,
+    bool cacheInputView,
+    uint64_t contentSeq) {
     if (!srcTex || !outSurf || !outPoolIndex || !m_device || !m_context) {
         return E_INVALIDARG;
     }
@@ -1270,7 +1274,19 @@ HRESULT VideoProcessor::ConvertTexture(
         if (m_freeSlots.empty()) return E_PENDING;
         slotIndex = m_freeSlots.front();
         m_freeSlots.pop();
+        m_pool[slotIndex].contentSeq = 0;
     }
+
+    auto markConvertedAndReturn = [&](HRESULT retHr) -> HRESULT {
+        if (SUCCEEDED(retHr)) {
+            std::lock_guard<std::mutex> lock(m_poolMutex);
+            m_pool[slotIndex].contentSeq = contentSeq;
+            if (contentSeq != 0) m_lastConvertedSlot = slotIndex;
+            m_pool[slotIndex].texture.CopyTo(outSurf);
+            *outPoolIndex = slotIndex;
+        }
+        return retHr;
+    };
 
     auto failReturn = [&](HRESULT hr) {
         ReleasePoolSlot(slotIndex);
@@ -1294,14 +1310,13 @@ HRESULT VideoProcessor::ConvertTexture(
         ~MtLock() { if (mt) mt->Leave(); }
     } mtGuard(d3dMt.Get());
 
-    // Fast hardware VideoProcessorBlt path ONLY for native/non-Lanczos plain SDR -> NV12.
-    if (!srcUvTex && !useLanczos2 && m_outputFormat == VideoOutputFormat::Nv12 &&
+    // Fast hardware VideoProcessorBlt path ONLY for cached native/non-Lanczos plain SDR -> NV12.
+    // Skipped when !cacheInputView (direct DXGI DDA zero-copy mode) so m_vpInputCache never holds a DWM texture ref.
+    if (cacheInputView && !srcUvTex && !useLanczos2 && m_outputFormat == VideoOutputFormat::Nv12 &&
         (inputSpace == HdrInputSpace::SdrBgra || inputSpace == HdrInputSpace::SdrNv12)) {
         HRESULT hr = RunVideoProcessorBlit(srcTex, srcSubresourceIndex, slotIndex, cropUv, validSrcWidth, validSrcHeight);
         if (SUCCEEDED(hr)) {
-            m_pool[slotIndex].texture.CopyTo(outSurf);
-            *outPoolIndex = slotIndex;
-            return S_OK;
+            return markConvertedAndReturn(S_OK);
         }
         // If VideoProcessorBlt isn't available on this texture format/flags, fall through to HLSL compute/pixel!
     }
@@ -1316,38 +1331,49 @@ HRESULT VideoProcessor::ConvertTexture(
     D3D11_TEXTURE2D_DESC srvTexDesc{};
     srvTex->GetDesc(&srvTexDesc);
 
+    auto makeSrv = [&](ID3D11Texture2D* tex, DXGI_FORMAT fmt, ComPtr<ID3D11ShaderResourceView>& outSrv) -> HRESULT {
+        if (cacheInputView) {
+            return GetOrCreateSrv(tex, fmt, outSrv);
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = fmt;
+        d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        d.Texture2D.MipLevels = 1;
+        return m_device->CreateShaderResourceView(tex, &d, &outSrv);
+    };
+
     ComPtr<ID3D11ShaderResourceView> srv0, srv1;
     int inputMode = 0;
     if (inputSpace == HdrInputSpace::ScRgbFp16) {
-        hr = GetOrCreateSrv(srvTex, DXGI_FORMAT_R16G16B16A16_FLOAT, srv0);
+        hr = makeSrv(srvTex, DXGI_FORMAT_R16G16B16A16_FLOAT, srv0);
         if (FAILED(hr)) return failReturn(hr);
         inputMode = 0;
     } else if (inputSpace == HdrInputSpace::Hdr10PqP010) {
         ID3D11Texture2D* uvTex = srcUvTex ? srcUvTex : srvTex;
-        hr = GetOrCreateSrv(srvTex, DXGI_FORMAT_R16_UNORM, srv0);
+        hr = makeSrv(srvTex, DXGI_FORMAT_R16_UNORM, srv0);
         if (FAILED(hr)) return failReturn(hr);
-        hr = GetOrCreateSrv(uvTex, DXGI_FORMAT_R16G16_UNORM, srv1);
+        hr = makeSrv(uvTex, DXGI_FORMAT_R16G16_UNORM, srv1);
         if (FAILED(hr)) return failReturn(hr);
         inputMode = 1;
     } else if (inputSpace == HdrInputSpace::SdrBt709P010) {
         ID3D11Texture2D* uvTex = srcUvTex ? srcUvTex : srvTex;
-        hr = GetOrCreateSrv(srvTex, DXGI_FORMAT_R16_UNORM, srv0);
+        hr = makeSrv(srvTex, DXGI_FORMAT_R16_UNORM, srv0);
         if (FAILED(hr)) return failReturn(hr);
-        hr = GetOrCreateSrv(uvTex, DXGI_FORMAT_R16G16_UNORM, srv1);
+        hr = makeSrv(uvTex, DXGI_FORMAT_R16G16_UNORM, srv1);
         if (FAILED(hr)) return failReturn(hr);
         inputMode = 4;
     } else if (inputSpace == HdrInputSpace::SdrBgra) {
         const DXGI_FORMAT bgraFmt = (srvTexDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
             ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
             : DXGI_FORMAT_B8G8R8A8_UNORM;
-        hr = GetOrCreateSrv(srvTex, bgraFmt, srv0);
+        hr = makeSrv(srvTex, bgraFmt, srv0);
         if (FAILED(hr)) return failReturn(hr);
         inputMode = 2;
     } else {
         ID3D11Texture2D* uvTex = srcUvTex ? srcUvTex : srvTex;
-        hr = GetOrCreateSrv(srvTex, DXGI_FORMAT_R8_UNORM, srv0);
+        hr = makeSrv(srvTex, DXGI_FORMAT_R8_UNORM, srv0);
         if (FAILED(hr)) return failReturn(hr);
-        hr = GetOrCreateSrv(uvTex, DXGI_FORMAT_R8G8_UNORM, srv1);
+        hr = makeSrv(uvTex, DXGI_FORMAT_R8G8_UNORM, srv1);
         if (FAILED(hr)) return failReturn(hr);
         inputMode = 3;
     }
@@ -1452,8 +1478,53 @@ HRESULT VideoProcessor::ConvertTexture(
         m_context->OMSetRenderTargets(1, &nullRtv, nullptr);
     }
 
-    m_pool[slotIndex].texture.CopyTo(outSurf);
-    *outPoolIndex = slotIndex;
+    return markConvertedAndReturn(S_OK);
+}
+
+HRESULT VideoProcessor::TryReuseLastConverted(
+    uint64_t expectedSeq,
+    ID3D11Texture2D** outSurf,
+    size_t* outPoolIndex) {
+    if (expectedSeq == 0 || !outSurf || !outPoolIndex || !m_device || !m_context) {
+        return S_FALSE;
+    }
+
+    size_t dstSlot = 0;
+    ComPtr<ID3D11Texture2D> srcTex;
+    ComPtr<ID3D11Texture2D> dstTex;
+    {
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        if (m_lastConvertedSlot >= m_pool.size() ||
+            m_pool[m_lastConvertedSlot].contentSeq != expectedSeq ||
+            !m_pool[m_lastConvertedSlot].texture ||
+            m_freeSlots.empty()) {
+            return S_FALSE;
+        }
+        dstSlot = m_freeSlots.front();
+        m_freeSlots.pop();
+        if (dstSlot == m_lastConvertedSlot) {
+            m_pool[dstSlot].contentSeq = expectedSeq;
+            m_pool[dstSlot].texture.CopyTo(outSurf);
+            *outPoolIndex = dstSlot;
+            return S_OK;
+        }
+        srcTex = m_pool[m_lastConvertedSlot].texture;
+        dstTex = m_pool[dstSlot].texture;
+        m_pool[dstSlot].contentSeq = expectedSeq;
+        m_lastConvertedSlot = dstSlot;
+    }
+
+    ComPtr<ID3D11Multithread> d3dMt;
+    m_device.As(&d3dMt);
+    struct MtLock {
+        ID3D11Multithread* mt = nullptr;
+        explicit MtLock(ID3D11Multithread* m) : mt(m) { if (mt) mt->Enter(); }
+        ~MtLock() { if (mt) mt->Leave(); }
+    } mtGuard(d3dMt.Get());
+
+    m_context->CopyResource(dstTex.Get(), srcTex.Get());
+    dstTex.CopyTo(outSurf);
+    *outPoolIndex = dstSlot;
     return S_OK;
 }
 

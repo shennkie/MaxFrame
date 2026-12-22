@@ -641,7 +641,15 @@ void RecorderService::LoadSettings() {
             m_settings.startWithWindows = true;
             migrated = true;
         }
-        m_settings.settingsVersion = 7;
+        // One-time v0.7.5 Free-Quality migration (settingsVersion <= 7):
+        // upgrades Pure-ASIC P4 -> P5 and enables 10-bit SDR + Competitive ROI QP-Delta (0% CUDA/3D cost).
+        if (loadedVersion < 8) {
+            if (m_settings.nvencPreset == L"p4") m_settings.nvencPreset = L"p5";
+            m_settings.tenBitSdr = true;
+            m_settings.roiCompetitiveMode = true;
+            migrated = true;
+        }
+        m_settings.settingsVersion = 8;
     } catch (...) {}
     if (migrated) {
         SaveSettings();
@@ -1556,6 +1564,8 @@ void RecorderService::SessionThreadMain() {
         vp.SetScaleFilter(ParseScaleFilter(cfg.scaleFilter));
         hr = vp.InitializeEx(device.Get(), context.Get(), srcW, srcH, dstW, dstH, fpsNum, fpsDen, vpFmt);
         if (FAILED(hr)) return hr;
+        // Reserve 1 extra pool slot so zero-copy CaptureDda can stage a direct-converted frame without E_PENDING.
+        vp.EnsurePoolCapacity(VideoProcessor::kPoolSize + 1);
 
         EncoderConfig ec{};
         ec.codec = chosenCodec;
@@ -1650,6 +1660,27 @@ void RecorderService::SessionThreadMain() {
                 }
             }
             m_discordProxyActive.store(proxyActive, std::memory_order_release);
+            // Attach direct-to-shader zero-copy DDA conversion when running without Discord proxy.
+            if (usingDda && !proxyActive) {
+                capDda.SetDirectConverter(
+                    [&](ID3D11Texture2D* ddaTex, uint32_t dw, uint32_t dh, DXGI_FORMAT dfmt, uint64_t dseq,
+                        ComPtr<ID3D11Texture2D>& dOutSurf, size_t& dOutSlot) -> HRESULT {
+                        if (dw != vp.SourceWidth() || dh != vp.SourceHeight()) {
+                            return S_FALSE; // Mid-session mode switch -> fall back to BGRA ring safely
+                        }
+                        const HdrInputSpace dInSp = (dfmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                            ? HdrInputSpace::ScRgbFp16
+                            : HdrInputSpace::SdrBgra;
+                        return vp.ConvertTexture(
+                            ddaTex, 0, dInSp, tmMode, sdrWhite, maxLum,
+                            dOutSurf.GetAddressOf(), &dOutSlot,
+                            nullptr, dw, dh, nullptr,
+                            /*cacheInputView=*/false, /*contentSeq=*/dseq);
+                    },
+                    [&](size_t slotToFree) { vp.ReleasePoolSlot(slotToFree); });
+            } else {
+                capDda.ClearDirectConverter();
+            }
             std::lock_guard<std::mutex> ml(m_metaMutex);
             m_activeEncoderSummary = encoder.Summary()
                 + (vp.IsComputeShaderActive() ? L" • CS" : L"")
@@ -1871,6 +1902,7 @@ void RecorderService::SessionThreadMain() {
             encoder.Shutdown();
             capWgc.Stop();
             capDda.Stop();
+            capDda.ClearDirectConverter();
             vp.Shutdown();
             context.Reset();
             device.Reset();
@@ -2007,76 +2039,118 @@ void RecorderService::SessionThreadMain() {
             } while (now.QuadPart < targetQpc && !m_stopFlag.load(std::memory_order_acquire));
         }
 
-        // Zero-copy direct GPU texture acquisition (no intermediate pacedTex!).
-        ComPtr<ID3D11Texture2D> capTex;
-        uint32_t capW = 0, capH = 0;
-        int64_t fQpc = 0;
-        uint64_t fSeq = 0;
-        const bool gotFrame = usingDda
-            ? capDda.AcquireLatestTexture(targetQpc, capTex, capW, capH, fQpc, fSeq)
-            : capWgc.AcquireLatestTexture(targetQpc, capTex, capW, capH, fQpc, fSeq);
-
-        if (gotFrame && capTex) {
-            // Inspect actual acquired texture format every frame so HDR toggles or SDR DDA fallbacks
-            // NEVER pass ScRgbFp16 onto a BGRA8 texture (prevents E_INVALIDARG stall loop!).
-            D3D11_TEXTURE2D_DESC capDesc{};
-            capTex->GetDesc(&capDesc);
-            const bool actualHdrTex = (capDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-            const HdrInputSpace inSp = actualHdrTex ? HdrInputSpace::ScRgbFp16 : HdrInputSpace::SdrBgra;
-            const int64_t nowPts = std::max<int64_t>(0, static_cast<int64_t>((static_cast<long double>(now.QuadPart - qpcStart.QuadPart) * 10000000.0L) / qpcFreq.QuadPart));
-            bool submitMain = true;
-            int64_t pts = 0;
-            int64_t dur = 0;
-            const int64_t nominalDur = std::max<int64_t>(10000LL, (10000000LL * static_cast<int64_t>(fpsDen)) / static_cast<int64_t>(fpsNum));
+        // Zero-copy direct-to-shader DDA fast path (single GPU pass — skips intermediate BGRA/FP16 CopyResource!).
+        const int64_t nowPts = std::max<int64_t>(0, static_cast<int64_t>((static_cast<long double>(now.QuadPart - qpcStart.QuadPart) * 10000000.0L) / qpcFreq.QuadPart));
+        const int64_t nominalDur = std::max<int64_t>(10000LL, (10000000LL * static_cast<int64_t>(fpsDen)) / static_cast<int64_t>(fpsNum));
+        auto computeTiming = [&](uint64_t fSeq, bool& outSubmit, int64_t& outPts, int64_t& outDur) {
+            outSubmit = true;
             if (vrrMode) {
                 const bool isNew = (lastEncodedPts < 0) || (fSeq != lastEncodedSeq) || ((nowPts - lastEncodedPts) >= 2500000LL);
                 if (!isNew) {
-                    submitMain = false;
+                    outSubmit = false;
                 } else {
-                    // Use true wall-clock QPC PTS with NO 250ms clamp; MuxerFmp4's 1-frame lookbehind
-                    // computes exact (nextPts - curPts) sample durations so audio NEVER drifts!
-                    pts = (lastEncodedPts < 0) ? nowPts : std::max<int64_t>(lastEncodedPts + 10000LL, nowPts);
-                    dur = nominalDur;
+                    outPts = (lastEncodedPts < 0) ? nowPts : std::max<int64_t>(lastEncodedPts + 10000LL, nowPts);
+                    outDur = nominalDur;
                 }
             } else {
-                pts = static_cast<int64_t>((static_cast<long double>(frameIdx) * 10000000.0L * fpsDen) / fpsNum);
+                outPts = static_cast<int64_t>((static_cast<long double>(frameIdx) * 10000000.0L * fpsDen) / fpsNum);
                 const int64_t nPts = static_cast<int64_t>((static_cast<long double>(frameIdx + 1) * 10000000.0L * fpsDen) / fpsNum);
-                dur = nPts - pts;
+                outDur = nPts - outPts;
             }
+        };
 
+        CaptureDda::DirectConvertedFrame directFrm{};
+        if (usingDda && !proxyActive && capDda.AcquireDirectConverted(directFrm)) {
+            bool submitMain = true;
+            int64_t pts = 0, dur = 0;
+            computeTiming(directFrm.sequence, submitMain, pts, dur);
             if (submitMain) {
-                ComPtr<ID3D11Texture2D> surf;
-                size_t slot = 0;
-                if (SUCCEEDED(vp.ConvertTexture(capTex.Get(), 0, inSp, tmMode, sdrWhite, maxLum, &surf, &slot, nullptr, capW, capH))) {
-                    if (FAILED(encoder.SubmitGpuFrame(surf.Get(), slot, pts, dur))) {
-                        ++droppedCount;
-                    } else {
-                        ++fpsFrames;
-                        lastEncodedSeq = fSeq;
-                        lastEncodedPts = pts;
-                    }
-                } else {
+                if (FAILED(encoder.SubmitGpuFrame(directFrm.surface.Get(), directFrm.poolIndex, pts, dur))) {
                     ++droppedCount;
+                } else {
+                    ++fpsFrames;
+                    lastEncodedSeq = directFrm.sequence;
+                    lastEncodedPts = pts;
                 }
-            }
-
-            // Dual-NVENC Instant Discord Proxy: pace AND stamp with real wall-clock QPC PTS so proxy
-            // video NEVER drifts away from WASAPI audio (even at 144Hz, VRR, or after frame stalls!).
-            const bool wantProxyFrame = proxyActive && ((nowPts - lastProxyPts) >= 330000LL);
-            if (wantProxyFrame) {
-                ComPtr<ID3D11Texture2D> pSurf;
-                size_t pSlot = 0;
-                const ToneMapMode pTm = actualHdrTex ? (tmMode == ToneMapMode::None ? ToneMapMode::Bt2390 : tmMode) : ToneMapMode::None;
-                if (SUCCEEDED(proxyVp.ConvertTexture(capTex.Get(), 0, inSp, pTm, sdrWhite, maxLum, &pSurf, &pSlot, nullptr, capW, capH))) {
-                    const int64_t pPts = (lastProxyPts < 0) ? nowPts : std::max<int64_t>(lastProxyPts + 100000LL, nowPts);
-                    if (SUCCEEDED(proxyEnc.SubmitGpuFrame(pSurf.Get(), pSlot, pPts, 333333LL))) {
-                        ++proxyFrameIdx;
-                        lastProxyPts = pPts;
-                    }
-                }
+            } else {
+                vp.ReleasePoolSlot(directFrm.poolIndex);
             }
         } else {
-            ++droppedCount;
+            // Standard texture acquisition (cursor-visible DDA, WGC window/display, Discord proxy, or CFR repeat frame).
+            ComPtr<ID3D11Texture2D> capTex;
+            uint32_t capW = 0, capH = 0;
+            int64_t fQpc = 0;
+            uint64_t fSeq = 0;
+            const bool gotFrame = usingDda
+                ? capDda.AcquireLatestTexture(targetQpc, capTex, capW, capH, fQpc, fSeq)
+                : capWgc.AcquireLatestTexture(targetQpc, capTex, capW, capH, fQpc, fSeq);
+
+            // Smart unchanged-frame reuse in CFR mode: skips HLSL Compute Shader / ToneMap / Lanczos2 completely!
+            bool reusedFrame = false;
+            if (!vrrMode && !proxyActive && lastEncodedSeq != 0 && (!gotFrame || fSeq == lastEncodedSeq)) {
+                bool submitMain = true;
+                int64_t pts = 0, dur = 0;
+                computeTiming(lastEncodedSeq, submitMain, pts, dur);
+                if (submitMain) {
+                    ComPtr<ID3D11Texture2D> rSurf;
+                    size_t rSlot = 0;
+                    if (vp.TryReuseLastConverted(lastEncodedSeq, &rSurf, &rSlot) == S_OK) {
+                        reusedFrame = true;
+                        if (FAILED(encoder.SubmitGpuFrame(rSurf.Get(), rSlot, pts, dur))) {
+                            ++droppedCount;
+                        } else {
+                            ++fpsFrames;
+                            lastEncodedPts = pts;
+                        }
+                    }
+                }
+            }
+
+            if (!reusedFrame && gotFrame && capTex) {
+                // Inspect actual acquired texture format every frame so HDR toggles or SDR DDA fallbacks
+                // NEVER pass ScRgbFp16 onto a BGRA8 texture (prevents E_INVALIDARG stall loop!).
+                D3D11_TEXTURE2D_DESC capDesc{};
+                capTex->GetDesc(&capDesc);
+                const bool actualHdrTex = (capDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+                const HdrInputSpace inSp = actualHdrTex ? HdrInputSpace::ScRgbFp16 : HdrInputSpace::SdrBgra;
+                bool submitMain = true;
+                int64_t pts = 0, dur = 0;
+                computeTiming(fSeq, submitMain, pts, dur);
+
+                if (submitMain) {
+                    ComPtr<ID3D11Texture2D> surf;
+                    size_t slot = 0;
+                    if (SUCCEEDED(vp.ConvertTexture(capTex.Get(), 0, inSp, tmMode, sdrWhite, maxLum, &surf, &slot, nullptr, capW, capH, nullptr, true, fSeq))) {
+                        if (FAILED(encoder.SubmitGpuFrame(surf.Get(), slot, pts, dur))) {
+                            ++droppedCount;
+                        } else {
+                            ++fpsFrames;
+                            lastEncodedSeq = fSeq;
+                            lastEncodedPts = pts;
+                        }
+                    } else {
+                        ++droppedCount;
+                    }
+                }
+
+                // Dual-NVENC Instant Discord Proxy: pace AND stamp with real wall-clock QPC PTS so proxy
+                // video NEVER drifts away from WASAPI audio (even at 144Hz, VRR, or after frame stalls!).
+                const bool wantProxyFrame = proxyActive && ((nowPts - lastProxyPts) >= 330000LL);
+                if (wantProxyFrame) {
+                    ComPtr<ID3D11Texture2D> pSurf;
+                    size_t pSlot = 0;
+                    const ToneMapMode pTm = actualHdrTex ? (tmMode == ToneMapMode::None ? ToneMapMode::Bt2390 : tmMode) : ToneMapMode::None;
+                    if (SUCCEEDED(proxyVp.ConvertTexture(capTex.Get(), 0, inSp, pTm, sdrWhite, maxLum, &pSurf, &pSlot, nullptr, capW, capH))) {
+                        const int64_t pPts = (lastProxyPts < 0) ? nowPts : std::max<int64_t>(lastProxyPts + 100000LL, nowPts);
+                        if (SUCCEEDED(proxyEnc.SubmitGpuFrame(pSurf.Get(), pSlot, pPts, 333333LL))) {
+                            ++proxyFrameIdx;
+                            lastProxyPts = pPts;
+                        }
+                    }
+                }
+            } else if (!reusedFrame) {
+                ++droppedCount;
+            }
         }
 
         ++frameIdx;
@@ -2107,6 +2181,18 @@ void RecorderService::SessionThreadMain() {
                 if (cfg.captureMode == L"dda" && monOwnedByNvidia &&
                     SUCCEEDED(capDda.StartForMonitor(device.Get(), context.Get(), targetMon, useHdrCap, cfg.captureCursor))) {
                     usingDda = true;
+                    if (!proxyActive) {
+                        capDda.SetDirectConverter(
+                            [&](ID3D11Texture2D* ddaTex, uint32_t dw, uint32_t dh, DXGI_FORMAT dfmt, uint64_t dseq,
+                                ComPtr<ID3D11Texture2D>& dOutSurf, size_t& dOutSlot) -> HRESULT {
+                                if (dw != vp.SourceWidth() || dh != vp.SourceHeight()) return S_FALSE;
+                                const HdrInputSpace dInSp = (dfmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                                    ? HdrInputSpace::ScRgbFp16 : HdrInputSpace::SdrBgra;
+                                return vp.ConvertTexture(ddaTex, 0, dInSp, tmMode, sdrWhite, maxLum,
+                                                         dOutSurf.GetAddressOf(), &dOutSlot, nullptr, dw, dh, nullptr, false, dseq);
+                            },
+                            [&](size_t slotToFree) { vp.ReleasePoolSlot(slotToFree); });
+                    }
                 } else if (SUCCEEDED(capWgc.StartForMonitor(device.Get(), context.Get(), targetMon, useHdrCap, cfg.captureCursor))) {
                     usingDda = false;
                 }
@@ -2132,7 +2218,7 @@ void RecorderService::SessionThreadMain() {
                         (lastLockAttemptTick == 0 || (tick - lastLockAttemptTick) >= 15000)) {
                         lastLockAttemptTick = tick;
                         const bool wasDda = usingDda;
-                        if (usingDda) { capDda.Stop(); usingDda = false; }
+                        if (usingDda) { capDda.Stop(); capDda.ClearDirectConverter(); usingDda = false; }
                         capWgc.Stop();
                         vp.ClearInputViewCaches();
                         if (proxyActive) proxyVp.ClearInputViewCaches();
@@ -2157,6 +2243,18 @@ void RecorderService::SessionThreadMain() {
                             if (wasDda && monOwnedByNvidia &&
                                 SUCCEEDED(capDda.StartForMonitor(device.Get(), context.Get(), targetMon, useHdrCap, cfg.captureCursor))) {
                                 usingDda = true;
+                                if (!proxyActive) {
+                                    capDda.SetDirectConverter(
+                                        [&](ID3D11Texture2D* ddaTex, uint32_t dw, uint32_t dh, DXGI_FORMAT dfmt, uint64_t dseq,
+                                            ComPtr<ID3D11Texture2D>& dOutSurf, size_t& dOutSlot) -> HRESULT {
+                                            if (dw != vp.SourceWidth() || dh != vp.SourceHeight()) return S_FALSE;
+                                            const HdrInputSpace dInSp = (dfmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                                                ? HdrInputSpace::ScRgbFp16 : HdrInputSpace::SdrBgra;
+                                            return vp.ConvertTexture(ddaTex, 0, dInSp, tmMode, sdrWhite, maxLum,
+                                                                     dOutSurf.GetAddressOf(), &dOutSlot, nullptr, dw, dh, nullptr, false, dseq);
+                                        },
+                                        [&](size_t slotToFree) { vp.ReleasePoolSlot(slotToFree); });
+                                }
                             } else {
                                 capWgc.StartForMonitor(device.Get(), context.Get(), targetMon, useHdrCap, cfg.captureCursor);
                                 usingDda = false;
@@ -2242,6 +2340,7 @@ void RecorderService::SessionThreadMain() {
     }
     capWgc.Stop();
     capDda.Stop();
+    capDda.ClearDirectConverter();
     vp.Shutdown();
     const AppSettings endSnap = GetSettings();
     if (endSnap.maxClipsGb > 0.0) EnforceClipsStorageQuota(m_clipsDir, endSnap.maxClipsGb);

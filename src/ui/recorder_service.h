@@ -29,7 +29,7 @@ struct AppSettings {
 
     // Pure NVIDIA NVENC Pro settings (Zero-Overhead Pure ASIC defaults — 0% CUDA/3D contention!)
     std::wstring codec = L"auto";        // "auto", "av1", "hevc", "h264"
-    std::wstring nvencPreset = L"p4";    // "p1".."p7"
+    std::wstring nvencPreset = L"p5";    // "p1".."p7" (Pure ASIC P5 on RTX 40/50)
     std::wstring nvencTuning = L"hq";    // "hq", "uhq", "ll", "ull"
     std::wstring nvencMultipass = L"disabled"; // "disabled" (1-Pass Pure ASIC), "qres", "fullres"
     std::wstring scaleFilter = L"auto";  // "auto", "lanczos2", "bilinear"
@@ -45,8 +45,8 @@ struct AppSettings {
     uint32_t lookaheadFrames = 0;
     uint32_t lookaheadLevel = 0;         // 0..3 or 15=Auto
     bool temporalFilter = false;         // Blackwell Temporal Filtering
-    bool roiCompetitiveMode = false;     // NVENC ROI QP-Delta Map (Crosshair + HUD)
-    bool tenBitSdr = false;              // 10-bit BT.709 P010 SDR (zero dark banding)
+    bool roiCompetitiveMode = true;      // NVENC ROI QP-Delta Map (Crosshair + HUD — 0% GPU cost)
+    bool tenBitSdr = true;               // 10-bit BT.709 P010 SDR (zero dark/smoke banding — 0% GPU cost)
     bool splitFrameAuto = false;
     bool hybridMp4 = true;               // OBS-class Hybrid MP4 flat moov finalizer
     bool instantDiscordProxy = false;    // Optional Dual-NVENC 720p30 <10MB Discord proxy ring
@@ -88,7 +88,7 @@ struct AppSettings {
     HotkeyConfig hotkeys;
     std::wstring pttKey = L"V";          // "V", "CAPS", "LALT", "TILDE", "MOUSE4", "MOUSE5"
 
-    int settingsVersion = 7;
+    int settingsVersion = 8;
     std::wstring updateRepo = L"shennkie/MaxFrame";
 };
 

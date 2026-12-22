@@ -227,7 +227,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     this.srcRate = 48000;
     this.speed = 1.0;
     this.mode = 'auto'; // 'auto' | 'keep' | 'deep'
-    this.sfxFocus = true;
+    this.sfxFocus = false;
     this.playing = false;
     this.volume = 1.0;
     this.muted = false;
@@ -395,10 +395,10 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     if (key === this.lastEqKey) return;
     this.lastEqKey = key;
     if (zone === 'varispeed') {
-      const t = Math.max(0, Math.min(1, (0.70 - this.speed) / 0.30));
-      this.eqHpf.setHighPass(sampleRate, 48 + 14 * t, 0.7071);
-      this.eqMud.setPeaking(sampleRate, 245, 1.1, -(2.5 + 1.5 * t));
-      this.eqAir.setHighShelf(sampleRate, 2400, 2.2 + 1.2 * t);
+      const t = Math.max(0, Math.min(1, (0.70 - this.speed) / 0.60));
+      this.eqHpf.setHighPass(sampleRate, 45 + 23 * t, 0.7071);
+      this.eqMud.setPeaking(sampleRate, 240, 1.1, -(2.0 + 1.8 * t));
+      this.eqAir.setHighShelf(sampleRate, 2400, 2.0 + 1.8 * t);
     } else if (zone === 'bullettime') {
       const t = Math.max(0, Math.min(1, (0.42 - this.speed) / 0.32));
       this.eqHpf.setHighPass(sampleRate, 62 + 12 * t, 0.7071);
@@ -419,7 +419,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     const frac = bFloat - b0;
     const env = this.sfxEnv[b0] * (1.0 - frac) + this.sfxEnv[b1] * frac;
     const slowAmt = Math.max(0, Math.min(1, (1.0 - this.speed) / 0.90));
-    const duckDb = -(6.0 + 26.0 * slowAmt); // -10dB@0.75x, -20dB@0.5x, -28dB@0.25x, -32dB@0.1x
+    const duckDb = -(5.0 + 13.0 * slowAmt); // Gentle optional emphasis: -8dB@0.75x, -12dB@0.5x, -15.8dB@0.25x, -18dB@0.1x
     const floorG = Math.pow(10.0, duckDb / 20.0);
     return floorG + (1.0 - floorG) * env;
   }
@@ -520,8 +520,9 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     if (this.mode === 'deep') return 'varispeed';
     if (this.mode === 'keep') return 'wsola';
     // Auto Cinema speed-adaptive selection:
+    // Default (sfxFocus=false) keeps 100% of game sound intact via clean 8-tap Lanczos4 slow-mo.
     if (this.speed >= 0.70) return 'wsola';
-    if (this.speed >= 0.42) return 'varispeed';
+    if (this.speed >= 0.42 || !this.sfxFocus) return 'varispeed';
     return 'bullettime';
   }
 
@@ -592,7 +593,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     // Smooth atmospheric low-end bed (automatically ducked under active crisp one-shot voices & ambient floor)
     sampleSincStereo(chL, chR, len, this.readPos, step, this.tmpA);
     const bedSfx = this.getSfxGain(this.readPos);
-    const bedWeight = (this.sfxFocus ? 0.35 : 0.72) / (1.0 + voiceEnergy * 1.4);
+    const bedWeight = (this.sfxFocus ? 0.55 : 0.78) / (1.0 + voiceEnergy * 1.4);
     out[0] = mixL + this.tmpA[0] * bedSfx * bedWeight;
     out[1] = mixR + this.tmpA[1] * bedSfx * bedWeight;
     this.readPos += step;

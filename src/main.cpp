@@ -2728,23 +2728,52 @@ int wmain(int argc, wchar_t** argv) {
                     lrb.PushVideoPacket(std::move(pkt));
                 });
             }
+            bool reuseOk = true;
             if (SUCCEEDED(lhr)) {
+                uint64_t reuseHits = 0;
+                uint64_t lastSeq = 0;
                 for (uint32_t i = 0; i < 360; ++i) {
-                    const float col[4] = {0.1f + 0.002f * i, 0.35f, 0.5f, 1.0f};
-                    ctx->ClearRenderTargetView(rtv.Get(), col);
                     ComPtr<ID3D11Texture2D> surf;
                     size_t slot = 0;
-                    int waited = 0;
-                    do {
-                        lhr = lvp.ConvertTexture(srcTex.Get(), 0, zerocap::HdrInputSpace::SdrBgra,
-                                                 zerocap::ToneMapMode::None, 200.0f, 1000.0f, &surf, &slot);
-                        if (lhr == E_PENDING) { Sleep(1); ++waited; }
-                    } while (lhr == E_PENDING && waited < 2000);
+                    const bool isRepeat = (i > 0 && (i % 6) == 3);
+                    if (isRepeat && lastSeq != 0) {
+                        int waited = 0;
+                        HRESULT rhr = S_FALSE;
+                        do {
+                            rhr = lvp.TryReuseLastConverted(lastSeq, &surf, &slot);
+                            if (rhr == S_FALSE) { Sleep(1); ++waited; }
+                        } while (rhr == S_FALSE && waited < 500);
+                        if (rhr == S_OK) {
+                            ++reuseHits;
+                            lhr = S_OK;
+                        } else {
+                            reuseOk = false;
+                            lhr = E_FAIL;
+                            break;
+                        }
+                    } else {
+                        const float col[4] = {0.1f + 0.002f * i, 0.35f, 0.5f, 1.0f};
+                        ctx->ClearRenderTargetView(rtv.Get(), col);
+                        lastSeq = static_cast<uint64_t>(i) + 1ULL;
+                        int waited = 0;
+                        do {
+                            // Also exercises non-cached SRV direct-DDA conversion path (cacheInputView = false).
+                            lhr = lvp.ConvertTexture(srcTex.Get(), 0, zerocap::HdrInputSpace::SdrBgra,
+                                                     zerocap::ToneMapMode::None, 200.0f, 1000.0f, &surf, &slot,
+                                                     nullptr, 0, 0, nullptr, /*cacheInputView=*/false, /*contentSeq=*/lastSeq);
+                            if (lhr == E_PENDING) { Sleep(1); ++waited; }
+                        } while (lhr == E_PENDING && waited < 2000);
+                    }
                     if (FAILED(lhr)) break;
                     const int64_t pts = static_cast<int64_t>((static_cast<long double>(i) * 10000000.0L) / 60.0L);
                     const int64_t nPts = static_cast<int64_t>((static_cast<long double>(i + 1) * 10000000.0L) / 60.0L);
                     lenc.SubmitGpuFrame(surf.Get(), slot, pts, nPts - pts);
                 }
+                // Confirm mismatched sequence ID is cleanly rejected with S_FALSE.
+                ComPtr<ID3D11Texture2D> badSurf;
+                size_t badSlot = 0;
+                const HRESULT missHr = lvp.TryReuseLastConverted(9999999ULL, &badSurf, &badSlot);
+                if (missHr != S_FALSE || reuseHits < 50) reuseOk = false;
             }
             PROCESS_MEMORY_COUNTERS_EX pmc{};
             pmc.cb = sizeof(pmc);
@@ -2761,11 +2790,11 @@ int wmain(int argc, wchar_t** argv) {
             lrb.Shutdown();
             RemoveDirectoryW(ramCacheDir.c_str());
 
-            const bool ok = SUCCEEDED(lhr) && lsr.ok && lsr.framesWritten == 360 &&
+            const bool ok = SUCCEEDED(lhr) && reuseOk && lsr.ok && lsr.framesWritten == 360 &&
                             ringRamMb < 12.0 && activeWsMb < 200.0 && activePrivMb < 220.0;
-            std::wprintf(L"  [LowRamSSD] Pure ASIC 1P SSD Replay       : %s (ws=%.1f MiB, priv=%.1f MiB, ringRam=%.2f MiB, disk=%.2f MiB, f=%llu)\n",
+            std::wprintf(L"  [LowRamSSD] Pure ASIC 1P SSD Replay       : %s (ws=%.1f MiB, priv=%.1f MiB, ringRam=%.2f MiB, disk=%.2f MiB, f=%llu, reuse=%d)\n",
                 ok ? L"PASS" : L"FAIL", activeWsMb, activePrivMb, ringRamMb, ringDiskMb,
-                static_cast<unsigned long long>(lsr.framesWritten));
+                static_cast<unsigned long long>(lsr.framesWritten), reuseOk ? 1 : 0);
             rc = ok ? 0 : 1;
         }
     } else if (opts.record || opts.replay) {

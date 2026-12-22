@@ -129,7 +129,7 @@ struct RingBuffer::RingFile {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             CREATE_ALWAYS,
-            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_SEQUENTIAL_SCAN,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
             nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             return nullptr;
@@ -333,6 +333,7 @@ bool ReadRingSpan(
     bool valid,
     uint64_t diskBytes,
     size_t audioTrackCount,
+    std::vector<uint8_t>& raw,
     ReadFn&& readFn,
     std::vector<EncodedPacket>& outVids,
     std::vector<std::vector<EncodedAudioPacket>>& outAuds) {
@@ -343,7 +344,7 @@ bool ReadRingSpan(
         return false;
     }
 
-    std::vector<uint8_t> raw(static_cast<size_t>(diskBytes));
+    raw.resize(static_cast<size_t>(diskBytes));
     if (!readFn(raw.data(), raw.size())) {
         return false;
     }
@@ -1197,9 +1198,11 @@ ReplaySaveResult RingBuffer::SaveReplay(const std::wstring& path, double maxDura
     if (modeSnap == ReplayStorageMode::Disk) {
         std::vector<EncodedPacket> segVids;
         std::vector<std::vector<EncodedAudioPacket>> segAuds;
+        std::vector<uint8_t> rawReadBuf;
+        rawReadBuf.reserve(2 * 1024 * 1024);
         for (const auto& ds : diskSegsSnap) {
             const bool spanValid = (ds && ds->ringFile);
-            if (!ReadRingSpan(spanValid, ds ? ds->diskBytes : 0, tracksSnap.size(),
+            if (!ReadRingSpan(spanValid, ds ? ds->diskBytes : 0, tracksSnap.size(), rawReadBuf,
                               [&](uint8_t* dst, size_t sz) { return ds->ringFile->ReadAt(ds->fileOffset, dst, sz); },
                               segVids, segAuds)) {
                 muxer.Finalize();

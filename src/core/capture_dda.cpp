@@ -178,6 +178,7 @@ HRESULT CaptureDda::StartForMonitor(
     m_width.store(outW, std::memory_order_release);
     m_height.store(outH, std::memory_order_release);
     m_framesCaptured.store(0, std::memory_order_release);
+    m_directConvertedCount.store(0, std::memory_order_release);
     m_hasFrame.store(false, std::memory_order_release);
     m_closed.store(false, std::memory_order_release);
     m_stopRequested.store(false, std::memory_order_release);
@@ -199,20 +200,32 @@ void CaptureDda::Stop() {
     m_running.store(false, std::memory_order_release);
     m_duplication.Reset();
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& slot : m_ring) slot = FrameSlot{};
-    m_writeIndex = 0;
-    m_lastDesktopTex.Reset();
-    m_cursorSrv.Reset();
-    m_cursorTex.Reset();
-    m_cursorSampler.Reset();
-    m_cursorBlend.Reset();
-    m_cursorPs.Reset();
-    m_cursorVs.Reset();
-    m_cursorReady = false;
-    m_hasFrame.store(false, std::memory_order_release);
-    m_device.Reset();
-    m_context.Reset();
+    DirectConvertedFrame leftover{};
+    DirectReleaseCallback relCb;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_directReady.valid) {
+            leftover = std::move(m_directReady);
+            m_directReady = {};
+        }
+        relCb = m_directReleaseCb;
+        for (auto& slot : m_ring) slot = FrameSlot{};
+        m_writeIndex = 0;
+        m_lastDesktopTex.Reset();
+        m_cursorSrv.Reset();
+        m_cursorTex.Reset();
+        m_cursorSampler.Reset();
+        m_cursorBlend.Reset();
+        m_cursorPs.Reset();
+        m_cursorVs.Reset();
+        m_cursorReady = false;
+        m_hasFrame.store(false, std::memory_order_release);
+        m_device.Reset();
+        m_context.Reset();
+    }
+    if (leftover.valid && relCb) {
+        relCb(leftover.poolIndex);
+    }
 }
 
 void CaptureDda::EnsureSlotTextureLocked(FrameSlot& slot, uint32_t width, uint32_t height, DXGI_FORMAT fmt) {
@@ -515,6 +528,63 @@ void CaptureDda::CaptureLoop() {
                                            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                                            desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
                 if (desc.Width > 0 && desc.Height > 0 && supportedFmt) {
+                    DirectConvertCallback convertCb;
+                    DirectReleaseCallback releaseCb;
+                    uint64_t directSeq = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        if (m_directConvertCb) {
+                            convertCb = m_directConvertCb;
+                            releaseCb = m_directReleaseCb;
+                            directSeq = m_nextSequence++;
+                        }
+                    }
+                    if (convertCb) {
+                        ComPtr<ID3D11Texture2D> directSurf;
+                        size_t directSlot = 0;
+                        const HRESULT chr = convertCb(
+                            srcTex.Get(), desc.Width, desc.Height, desc.Format, directSeq, directSurf, directSlot);
+                        if (chr == S_OK && directSurf) {
+                            srcTex.Reset();
+                            desktopRes.Reset();
+                            m_duplication->ReleaseFrame();
+                            DirectConvertedFrame displaced{};
+                            {
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                if (m_directReady.valid) {
+                                    displaced = std::move(m_directReady);
+                                }
+                                m_directReady.surface = std::move(directSurf);
+                                m_directReady.poolIndex = directSlot;
+                                m_directReady.qpcTimestamp = frameQpc;
+                                m_directReady.sequence = directSeq;
+                                m_directReady.valid = true;
+                                m_lastDesktopW = desc.Width;
+                                m_lastDesktopH = desc.Height;
+                                m_lastDesktopFmt = desc.Format;
+                                m_lastDesktopFresh = false;
+                                m_captureFormat.store(desc.Format, std::memory_order_release);
+                                m_hdrCapture.store(desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT, std::memory_order_release);
+                                m_width.store(desc.Width, std::memory_order_release);
+                                m_height.store(desc.Height, std::memory_order_release);
+                                m_framesCaptured.fetch_add(1, std::memory_order_release);
+                                m_directConvertedCount.fetch_add(1, std::memory_order_release);
+                                m_hasFrame.store(true, std::memory_order_release);
+                                lastCopyQpc = nowQpc.QuadPart;
+                            }
+                            if (displaced.valid && releaseCb) {
+                                releaseCb(displaced.poolIndex);
+                            }
+                            continue;
+                        }
+                        if (chr == E_PENDING) {
+                            srcTex.Reset();
+                            desktopRes.Reset();
+                            m_duplication->ReleaseFrame();
+                            continue;
+                        }
+                    }
+
                     {
                         std::lock_guard<std::mutex> lock(m_mutex);
                         FrameSlot& slot = m_ring[m_writeIndex];
@@ -639,6 +709,39 @@ bool CaptureDda::WaitForFirstFrame(uint32_t timeoutMs) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return m_hasFrame.load(std::memory_order_acquire);
+}
+
+void CaptureDda::SetDirectConverter(DirectConvertCallback convertCb, DirectReleaseCallback releaseCb) {
+    DirectConvertedFrame displaced{};
+    DirectReleaseCallback oldRelCb;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_directReady.valid) {
+            displaced = std::move(m_directReady);
+            m_directReady = {};
+        }
+        oldRelCb = m_directReleaseCb;
+        m_directConvertCb = std::move(convertCb);
+        m_directReleaseCb = std::move(releaseCb);
+    }
+    if (displaced.valid && oldRelCb) {
+        oldRelCb(displaced.poolIndex);
+    }
+}
+
+void CaptureDda::ClearDirectConverter() {
+    SetDirectConverter(nullptr, nullptr);
+}
+
+bool CaptureDda::AcquireDirectConverted(DirectConvertedFrame& outFrame) {
+    outFrame = {};
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_directReady.valid || !m_directReady.surface) {
+        return false;
+    }
+    outFrame = std::move(m_directReady);
+    m_directReady = {};
+    return true;
 }
 
 bool CaptureDda::AcquireLatestTexture(

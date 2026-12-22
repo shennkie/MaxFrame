@@ -238,7 +238,7 @@ bool HttpGetHttpsStrict(
         return false;
     }
 
-    HINTERNET hSess = WinHttpOpen(L"MaxFrame-Updater/0.7.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET hSess = WinHttpOpen(L"MaxFrame-Updater/0.7.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { outError = L"WinHttpOpen failed"; return false; }
 

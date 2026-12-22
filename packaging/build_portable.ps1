@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.7.4",
+    [string]$Version = "0.7.5",
     [string]$BuildDir = "$PSScriptRoot\..\build",
     [string]$DistDir  = "$PSScriptRoot\..\dist"
 )
@@ -42,10 +42,12 @@ Usage:
 - Launch MaxFrame.exe --minimized to start straight in the system tray.
 - Advanced CLI / benchmark / QA utility is located in .\tools\maxframe_cli.exe.
 
-Key Features (v0.7.4 Zero-Disk-Churn Circular SSD Ring & Coalesced MP4 I/O):
-- Single Rolling Circular SSD Temp Ring File: replaced per-GOP .zcseg file create/close/delete churn (NTFS MFT + Windows Defender re-scanning) with one persistent circular zc_ring file opened with FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_SEQUENTIAL_SCAN — keeping hot replay buffers in zero-wear OS Standby Cache (0% Task Manager Disk% on typical gaming sessions) with collision-free wrap-around and automatic crash-safe deletion.
-- Coalesced Manual-Recording MP4 Writes: MuxerFmp4 now coalesces each fragment's header + video + audio payloads into one sequential write at background I/O priority (save batch mode stays full speed), uses FILE_FLAG_SEQUENTIAL_SCAN, and throttles NVMe FlushFileBuffers barriers to every 8th fragment (~16s) while keeping initial header + Finalize() flushes intact.
-- Ultra-Low-RAM SSD Replay (<200 MB Active): dynamic NVENC bitstream ring (4 slots for Pure ASIC 1-Pass, scaling up for Lookahead/B-Frames/TF), VideoProcessor poolSize=4, 2s/4 MiB SSD staging, WebView2 LOW memory target + working-set trim on minimize/close/stop.
+Key Features (v0.7.5 Max-Efficiency Pipeline, Free-Quality Blackwell Defaults & Natural Slow-Mo Audio):
+- Direct-to-Shader Zero-Copy DXGI DDA Capture: converts hidden-cursor gameplay frames directly from DWM's acquired scanout texture into NV12/P010 in ONE GPU pass (~50% less capture VRAM bandwidth, zero cached DWM surface refs).
+- Smart Unchanged-Frame Reuse (CFR): VideoProcessor::TryReuseLastConverted skips HLSL Compute Shader / ToneMap / Lanczos2 on repeated lobby/menu frames.
+- Free-Quality Pure-ASIC Auto-Profile (RTX 40/50, 0% CUDA/3D Cost): P5 preset, 10-bit BT.709 SDR (P010) default ON, Competitive ROI QP-Delta (crosshair + HUD) default ON, and sharper Auto bitrate curve (AV1 32 Mbps @ 4K60 -> ~10 Mbps @ 1080p60 / ~16 Mbps @ 1440p60).
+- Zero-Polling Async NVENC Drain + Packet Buffer Recycler + Reusable SaveReplay Buffer + SSD Burst Fix (removed SEQUENTIAL_SCAN from temporary ring file to cut peak NVMe bursts 3.23% -> 1.96%).
+- Natural Optimized Slow-Motion Audio: default Auto Cinema Slow-Mo (sfxFocus=false) keeps 100% of game sound intact across 0.10x-2.00x; optional SFX Focus provides gentler -5 to -18 dB ambient ducking without muting the game.
 - Isolated System Audio Loopback + Output Device Picker (fixes SteelSeries Sonar virtual mic render-endpoint bleed), Record Microphone & Start with Windows Default ON, Silent Tray Startup Alert (zero screen overlays), In-App PTT Indicator, Game-Only Instant Replay (Default) + Desktop Capture Toggle, MaxFrame Brand & Icon Suite, Streamlined Studio UX, Upfront Discord Feasibility Guard, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
 - Includes BUILD_REPLICA_PROMPT.txt: complete AI architecture prompt to rebuild an exact replica of MaxFrame v$cleanVer.
 
