@@ -1301,6 +1301,29 @@ int RunQaSuite(const std::wstring& outDir) {
                     static_cast<unsigned long long>(liveLoopPkts));
                 if (!ok3g) allOk = false;
             }
+
+            // [3h] Low-RAM Pure-ASIC SSD Replay Footprint (runs in a clean child process so [3e] CUDA/NVDEC
+            // doesn't pollute PrivateUsage, proving real-world MaxFrame SSD Replay RAM < 200 MB!)
+            {
+                wchar_t selfExe[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
+                std::wstring cmdLine = L"\"" + std::wstring(selfExe) + L"\" --test-lowram-ssd --out-dir \"" + outDir + L"\"";
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                bool childOk = false;
+                if (CreateProcessW(selfExe, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, 30000);
+                    DWORD childEc = 1;
+                    GetExitCodeProcess(pi.hProcess, &childEc);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    childOk = (childEc == 0);
+                }
+                std::wprintf(L"  [3h] Low-RAM SSD Replay (Pure ASIC 1P)    : %s (isolated process)\n",
+                    childOk ? L"PASS" : L"FAIL");
+                if (!childOk) allOk = false;
+            }
         }
     }
 
@@ -1841,6 +1864,7 @@ struct CliOptions {
     bool testNvenc1080p = false;
     bool testTrim = false;
     bool testQa = false;
+    bool testLowRamSsd = false;
     bool testBlackwell = false;
     bool trim = false;
     bool smartCut = false;
@@ -1912,6 +1936,7 @@ bool ParseArgs(int argc, wchar_t** argv, CliOptions& opts) {
         else if (arg == L"--test-tonemap") opts.testToneMap = true;
         else if (arg == L"--test-nvenc-1080p") opts.testNvenc1080p = true;
         else if (arg == L"--test-qa") opts.testQa = true;
+        else if (arg == L"--test-lowram-ssd") opts.testLowRamSsd = true;
         else if (arg == L"--test-blackwell") opts.testBlackwell = true;
         else if (arg == L"--test-trim") opts.testTrim = true;
         else if (arg == L"--trim") opts.trim = true;
@@ -2008,8 +2033,8 @@ bool ParseArgs(int argc, wchar_t** argv, CliOptions& opts) {
 
     return opts.probe || opts.record || opts.replay || opts.testDrift ||
            opts.testToneMap || opts.testNvenc1080p || opts.testTrim || opts.testQa ||
-           opts.testBlackwell || opts.trim || opts.discordExport || opts.testUpdater ||
-           opts.verifyFile || opts.checkUpdate;
+           opts.testLowRamSsd || opts.testBlackwell || opts.trim || opts.discordExport ||
+           opts.testUpdater || opts.verifyFile || opts.checkUpdate;
 }
 
 std::vector<zerocap::AudioTrackSpec> BuildAudioSpecs(const CliOptions& opts) {
@@ -2627,6 +2652,96 @@ int wmain(int argc, wchar_t** argv) {
                     dr.error.c_str(), static_cast<unsigned long long>(dr.outputBytes), dr.passesUsed);
                 rc = 1;
             }
+        }
+    } else if (opts.testLowRamSsd) {
+        CreateDirectoryW(opts.outDir.c_str(), nullptr);
+        const auto adapters = zerocap::EnumerateAdapters();
+        const int nvIdx = zerocap::FindPrimaryNvidiaAdapter(adapters);
+        if (nvIdx < 0) {
+            std::fwprintf(stderr, L"[LowRamSSD] FAIL: No NVIDIA GPU found\n");
+            rc = 1;
+        } else {
+            ComPtr<ID3D11Device> dev;
+            ComPtr<ID3D11DeviceContext> ctx;
+            HRESULT lhr = zerocap::CreateD3D11DeviceForAdapter(adapters[nvIdx], dev, ctx);
+            zerocap::VideoProcessor lvp;
+            if (SUCCEEDED(lhr)) lhr = lvp.InitializeEx(dev.Get(), ctx.Get(), 1920, 1080, 1920, 1080, 60, 1, zerocap::VideoOutputFormat::Nv12);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 1920; td.Height = 1080; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            ComPtr<ID3D11Texture2D> srcTex;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            if (SUCCEEDED(lhr)) lhr = dev->CreateTexture2D(&td, nullptr, &srcTex);
+            if (SUCCEEDED(lhr)) lhr = dev->CreateRenderTargetView(srcTex.Get(), nullptr, &rtv);
+
+            const std::wstring ramCacheDir = opts.outDir + L"\\qa_lowram_ssd_tmp";
+            const std::wstring ramOutPath = opts.outDir + L"\\qa_lowram_ssd.mp4";
+            zerocap::RingBuffer lrb;
+            lrb.SetStorageMode(zerocap::ReplayStorageMode::Disk, ramCacheDir, 512ULL * 1024ULL * 1024ULL);
+            lrb.Configure(zerocap::VideoCodec::Av1, 1920, 1080, 60, 1, 120.0, 64ULL * 1024ULL * 1024ULL, false, {}, false, 1000.0f, 0.01f);
+
+            zerocap::EncoderConfig lec{};
+            lec.codec = zerocap::VideoCodec::Av1;
+            lec.srcWidth = 1920; lec.srcHeight = 1080;
+            lec.encWidth = 1920; lec.encHeight = 1080;
+            lec.fpsNum = 60; lec.fpsDen = 1;
+            lec.rateControl = zerocap::RateControlMode::PeakConstrainedVbr;
+            lec.bitrateKbps = 20000;
+            lec.preset = zerocap::NvencPreset::P4;
+            lec.tuning = zerocap::NvencTuning::HighQuality;
+            lec.multiPass = zerocap::NvencMultiPass::Disabled;
+            lec.gopSeconds = 2;
+            lec.bFrames = 0;
+            lec.spatialAq = false;
+            lec.temporalAq = false;
+            lec.lookaheadFrames = 0;
+
+            zerocap::NvencEncoder lenc;
+            if (SUCCEEDED(lhr)) {
+                lhr = lenc.Initialize(dev.Get(), &lvp, lec, [&](zerocap::EncodedPacket&& pkt) {
+                    lrb.PushVideoPacket(std::move(pkt));
+                });
+            }
+            if (SUCCEEDED(lhr)) {
+                for (uint32_t i = 0; i < 360; ++i) {
+                    const float col[4] = {0.1f + 0.002f * i, 0.35f, 0.5f, 1.0f};
+                    ctx->ClearRenderTargetView(rtv.Get(), col);
+                    ComPtr<ID3D11Texture2D> surf;
+                    size_t slot = 0;
+                    int waited = 0;
+                    do {
+                        lhr = lvp.ConvertTexture(srcTex.Get(), 0, zerocap::HdrInputSpace::SdrBgra,
+                                                 zerocap::ToneMapMode::None, 200.0f, 1000.0f, &surf, &slot);
+                        if (lhr == E_PENDING) { Sleep(1); ++waited; }
+                    } while (lhr == E_PENDING && waited < 2000);
+                    if (FAILED(lhr)) break;
+                    const int64_t pts = static_cast<int64_t>((static_cast<long double>(i) * 10000000.0L) / 60.0L);
+                    const int64_t nPts = static_cast<int64_t>((static_cast<long double>(i + 1) * 10000000.0L) / 60.0L);
+                    lenc.SubmitGpuFrame(surf.Get(), slot, pts, nPts - pts);
+                }
+            }
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+            const double activeWsMb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+            const double activePrivMb = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+            const double ringRamMb = static_cast<double>(lrb.TotalRamBytes()) / (1024.0 * 1024.0);
+
+            lenc.Shutdown();
+            lvp.Shutdown();
+            lrb.FlushPendingDiskWrites();
+            const double ringDiskMb = static_cast<double>(lrb.TotalDiskBytes()) / (1024.0 * 1024.0);
+            const auto lsr = lrb.SaveReplay(ramOutPath, 0.0);
+            lrb.Shutdown();
+            RemoveDirectoryW(ramCacheDir.c_str());
+
+            const bool ok = SUCCEEDED(lhr) && lsr.ok && lsr.framesWritten == 360 &&
+                            ringRamMb < 12.0 && activeWsMb < 200.0 && activePrivMb < 220.0;
+            std::wprintf(L"  [LowRamSSD] Pure ASIC 1P SSD Replay       : %s (ws=%.1f MiB, priv=%.1f MiB, ringRam=%.2f MiB, disk=%.2f MiB, f=%llu)\n",
+                ok ? L"PASS" : L"FAIL", activeWsMb, activePrivMb, ringRamMb, ringDiskMb,
+                static_cast<unsigned long long>(lsr.framesWritten));
+            rc = ok ? 0 : 1;
         }
     } else if (opts.record || opts.replay) {
         rc = RunSession(opts);

@@ -109,7 +109,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $ver = "${{ github.ref_name }}"
-          if (-not $ver -or $ver -eq 'main') { $ver = '0.7.2' }
+          if (-not $ver -or $ver -eq 'main') { $ver = '0.7.3' }
           ./packaging/build_portable.ps1 -Version $ver
 
       - name: Build Inno Setup Installer & Assert < 10 MB
@@ -118,7 +118,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $ver = ("${{ github.ref_name }}").TrimStart('v', 'V')
-          if (-not $ver -or $ver -eq 'main') { $ver = '0.7.2' }
+          if (-not $ver -or $ver -eq 'main') { $ver = '0.7.3' }
           choco install innosetup -y --no-progress
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$ver" packaging/ZeroCap.iss
           if (-not (Test-Path "dist/MaxFrame-Setup.exe")) { throw "Missing dist/MaxFrame-Setup.exe" }

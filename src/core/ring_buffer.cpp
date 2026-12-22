@@ -13,13 +13,13 @@ namespace {
 
 constexpr uint64_t kLowRamThresholdBytes = 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kLowDiskThresholdBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-// Optimal coalesced SSD segment targets:
-// Flush once every ~4s (2 GOPs) or 16 MiB (whichever comes first) in ONE sequential write at
-// Windows IoPriorityVeryLow (THREAD_MODE_BACKGROUND_BEGIN). Keeps ring RAM <24 MiB while
+// Optimal lean SSD segment targets:
+// Flush once every ~2s (1 GOP) or 4 MiB (whichever comes first) in ONE sequential write at
+// Windows IoPriorityVeryLow (THREAD_MODE_BACKGROUND_BEGIN). Keeps total ring RAM <10 MiB while
 // keeping NVMe write amplification near 1.0x and never competing with game SSD reads!
-constexpr int64_t kDiskCoalesceSpan100ns = 40000000LL;         // 4.0 seconds (2 GOPs)
-constexpr uint64_t kDiskCoalesceBytes = 16ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kMaxPendingDiskRamBytes = 24ULL * 1024ULL * 1024ULL;
+constexpr int64_t kDiskCoalesceSpan100ns = 20000000LL;         // 2.0 seconds (1 GOP)
+constexpr uint64_t kDiskCoalesceBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxPendingDiskRamBytes = 8ULL * 1024ULL * 1024ULL;
 constexpr uint32_t kSegMagic = 0x4753435Au; // "ZCSG"
 constexpr uint32_t kSegVersion = 1u;
 
@@ -393,7 +393,7 @@ void RingBuffer::DiskWriterLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     std::vector<uint8_t> scratch;
-    scratch.reserve(4 * 1024 * 1024);
+    scratch.reserve(2 * 1024 * 1024);
 
     while (true) {
         std::shared_ptr<PendingSegment> seg;
@@ -445,9 +445,9 @@ void RingBuffer::DiskWriterLoop() {
         }
         toRelease.clear();
         // Keep scratch buffer lean so transient bitrate spikes never pin large RAM!
-        if (scratch.capacity() > 24ULL * 1024ULL * 1024ULL) {
+        if (scratch.capacity() > 6ULL * 1024ULL * 1024ULL) {
             std::vector<uint8_t>().swap(scratch);
-            scratch.reserve(4 * 1024 * 1024);
+            scratch.reserve(2 * 1024 * 1024);
         }
         m_diskIdleCv.notify_all();
     }

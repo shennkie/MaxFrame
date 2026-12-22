@@ -4,7 +4,7 @@
 
 namespace zerocap {
 
-// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.2 WebView2 shell.
+// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.3 WebView2 shell.
 // - Zero external CDNs, zero telemetry, zero innerHTML with untrusted data (100% DOM textContent)
 // - Streamlined Studio layout: big video player on the left, calm Clips rail on the right,
 //   unified playback bar + direct one-click Slow-Mo strip, pop-out Trim & Discord/Share drawers
@@ -1925,7 +1925,7 @@ function applyState(m) {
   if (m.captureTargetLabel) setTxt(telTarget, m.captureTargetLabel);
   telTarget.classList.toggle('locked', Boolean(m.windowLocked || (m.activeGame && m.activeGame.length > 0)));
   if (m.activeEncoder) setTxt(telEnc, m.activeEncoder);
-  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.2'));
+  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.3'));
   setTxt(btnMicMute, m.micMuted ? 'Unmute Mic (Alt+M)' : 'Mute Mic (Alt+M)');
   if (pttBadge) {
     pttBadge.style.display = m.pttEnabled ? 'inline-block' : 'none';
@@ -2234,6 +2234,7 @@ if (window.chrome && window.chrome.webview) {
     }
     else if (m.type === 'smokePlay') runSmokePlay(m.name || '');
     else if (m.type === 'smokeQa') runSmokeQa(m.clipLarge || '', m.clipRename || '');
+    else if (m.type === 'trimMemory') { if (preview && preview.paused) releaseWebAudioCache(); }
     else if (m.type === 'toast') toast(m.text, m.level === 'error');
     else if (m.type === 'exportProgress') {
       if (m.percent < 0) {

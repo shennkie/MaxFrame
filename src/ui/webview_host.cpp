@@ -309,6 +309,7 @@ void WebViewHost::CleanupWebView() {
         }
         m_impl->env.Reset();
     }
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 }
 
 void WebViewHost::ResizeWebView() {
@@ -354,7 +355,12 @@ void WebViewHost::SetMinimizedState(bool minimized) {
     if (!m_impl || !m_impl->controller || !m_impl->webview) return;
 
     if (minimized) {
+        PostJson(L"{\"type\":\"trimMemory\"}");
         m_impl->controller->put_IsVisible(FALSE);
+        ComPtr<ICoreWebView2_19> wv19;
+        if (SUCCEEDED(m_impl->webview.As(&wv19)) && wv19) {
+            wv19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
         if (!m_suspended) {
             ComPtr<ICoreWebView2_3> wv3;
             if (SUCCEEDED(m_impl->webview.As(&wv3)) && wv3) {
@@ -363,7 +369,12 @@ void WebViewHost::SetMinimizedState(bool minimized) {
                     [](HRESULT, BOOL) -> HRESULT { return S_OK; }).Get());
             }
         }
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
     } else {
+        ComPtr<ICoreWebView2_19> wv19;
+        if (SUCCEEDED(m_impl->webview.As(&wv19)) && wv19) {
+            wv19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+        }
         if (m_suspended) {
             ComPtr<ICoreWebView2_3> wv3;
             if (SUCCEEDED(m_impl->webview.As(&wv3)) && wv3) {
@@ -426,7 +437,10 @@ void WebViewHost::InitWebView2() {
         envOpts->put_AdditionalBrowserArguments(
             L"--autoplay-policy=no-user-gesture-required "
             L"--disable-direct-composition-video-overlays "
-            L"--disable-features=DirectCompositionOverlay,UseSkiaGraphite");
+            L"--disable-features=DirectCompositionOverlay,UseSkiaGraphite "
+            L"--disk-cache-size=8388608 "
+            L"--media-cache-size=8388608 "
+            L"--js-flags=--max-old-space-size=96");
     }
 
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
@@ -438,8 +452,8 @@ void WebViewHost::InitWebView2() {
                 if (!alive->load(std::memory_order_acquire) || !m_hwnd || m_hwnd != hwnd) return S_OK;
                 if (FAILED(result) || !env) {
                     const int r = MessageBoxW(hwnd,
-                        L"Microsoft Edge WebView2 Runtime is required to display the ZeroCap interface.\n\nOpen the official Microsoft download page?",
-                        L"ZeroCap — WebView2 Runtime Required", MB_YESNO | MB_ICONWARNING);
+                        L"Microsoft Edge WebView2 Runtime is required to display the MaxFrame interface.\n\nOpen the official Microsoft download page?",
+                        L"MaxFrame — WebView2 Runtime Required", MB_YESNO | MB_ICONWARNING);
                     if (r == IDYES) {
                         ShellExecuteW(nullptr, L"open", L"https://developer.microsoft.com/en-us/microsoft-edge/webview2/", nullptr, nullptr, SW_SHOW);
                     }
@@ -697,7 +711,7 @@ void WebViewHost::InitWebView2() {
 
     if (FAILED(hr)) {
         MessageBoxW(hwnd, L"WebView2 initialization failed. Ensure Microsoft Edge WebView2 Runtime is installed.",
-                    L"ZeroCap — UI Error", MB_OK | MB_ICONERROR);
+                    L"MaxFrame — UI Error", MB_OK | MB_ICONERROR);
     }
 }
 

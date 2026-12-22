@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.7.2",
+    [string]$Version = "0.7.3",
     [string]$BuildDir = "$PSScriptRoot\..\build",
     [string]$DistDir  = "$PSScriptRoot\..\dist"
 )
@@ -42,11 +42,9 @@ Usage:
 - Launch MaxFrame.exe --minimized to start straight in the system tray.
 - Advanced CLI / benchmark / QA utility is located in .\tools\maxframe_cli.exe.
 
-Key Features (v0.7.2 Isolated System Audio Loopback, Default Mic/Startup & Tray Alert):
-- Isolated System Audio Loopback + Output Device Picker: switched System Audio from global ProcessLoopback (which swept virtual mic render endpoints like SteelSeries Sonar - Microphone into System Audio, causing doubled voices and leaked mic audio) to endpoint-specific WASAPI Loopback on Default Playback or a pinned render endpoint ID.
-- Record Microphone & Start with Windows Default ON: fresh installs and migrated v0.7.1 configs automatically enable Record Microphone and HKCU Run\MaxFrame boot start (with native silent tray balloon confirmation on --minimized launch, zero screen overlays).
-- Live In-App Push-to-Talk Indicator: compact PTT: LIVE / GATED badge beside Push-to-Talk Mode in Settings -> Audio & Mic DSP (strictly in-app, zero overlays).
-- Windows Auto-Start Fix, Game-Only Instant Replay (Default) + Desktop Capture Toggle, Complete Settings Audit & Live Hot-Apply, MaxFrame Brand & Multi-Resolution Icon Suite, Streamlined Studio UX, Upfront Discord Feasibility Guard, Zero-Flicker OLED/240Hz Stability, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
+Key Features (v0.7.3 Ultra-Low-RAM SSD Replay & Dynamic NVENC Bitstream Ring):
+- Massive SSD Replay RAM Reduction (Matches/Beats NVIDIA App): replaced hardcoded 64x ~8 MB pinned NVENC bitstream ring (~538 MB on RTX 50-series) with a dynamically sized ring (4 slots for Pure ASIC 1-Pass, scaling up for Lookahead/B-Frames/TF), slimmed the VideoProcessor default surface pool from 8 to 4, tightened SSD Disk Cache staging (2s / 4 MiB flush, 8 MiB pending cap, 2-6 MiB scratch), and added WebView2 LOW memory target + AudioWorklet cache release + working-set trimming on minimize/close/stop.
+- Isolated System Audio Loopback + Output Device Picker (fixes SteelSeries Sonar virtual mic render-endpoint bleed), Record Microphone & Start with Windows Default ON, Silent Tray Startup Alert (zero screen overlays), In-App PTT Indicator, Game-Only Instant Replay (Default) + Desktop Capture Toggle, MaxFrame Brand & Icon Suite, Streamlined Studio UX, Upfront Discord Feasibility Guard, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
 - Includes BUILD_REPLICA_PROMPT.txt: complete AI architecture prompt to rebuild an exact replica of MaxFrame v$cleanVer.
 
 Default Non-Swallowing Raw Input Hotkeys:

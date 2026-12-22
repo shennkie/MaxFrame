@@ -378,6 +378,7 @@ struct NvencEncoder::Impl {
     std::deque<PendingOutput> outQueue;
     std::unordered_map<uint64_t, std::deque<MappedInputSlot>> inFlightByPts;
     size_t poolCapacity = VideoProcessor::kPoolSize;
+    size_t outputRingCount = 4;
     size_t outWriteIdx = 0;
     uint32_t dtsReorderFrames = 0;
     bool finishing = false;
@@ -631,7 +632,7 @@ struct NvencEncoder::Impl {
                         std::lock_guard<std::mutex> lock(mutex);
                         queuedCount = outQueue.size();
                     }
-                    if (queuedCount < kOutputRingSize) break;
+                    if (queuedCount < outputRingCount) break;
                     drainReadyAsync(true);
                 }
             }
@@ -687,7 +688,7 @@ struct NvencEncoder::Impl {
                 if (st == NV_ENC_SUCCESS || st == NV_ENC_ERR_NEED_MORE_INPUT) {
                     inFlightByPts[static_cast<uint64_t>(item.pts100ns)].push_back(
                         {mapRes.mappedResource, item.poolIndex, item.pts100ns});
-                    outWriteIdx = (outWriteIdx + 1) % kOutputRingSize;
+                    outWriteIdx = (outWriteIdx + 1) % outputRingCount;
                     PendingOutput queued{};
                     queued.bitstream = outPtr;
                     queued.event = outEv;
@@ -700,7 +701,7 @@ struct NvencEncoder::Impl {
                         outQueue.push_back(queued);
                     }
                     drainReadyAsync(false);
-                    // Keep at least 2 pool slots free so VideoProcessor never stalls on E_PENDING.
+                    // Keep at least 1 pool slot free so VideoProcessor never stalls on E_PENDING.
                     while (true) {
                         size_t inFlightCount = 0;
                         size_t qCount = 0;
@@ -709,7 +710,7 @@ struct NvencEncoder::Impl {
                             qCount = outQueue.size();
                             for (const auto& kv : inFlightByPts) inFlightCount += kv.second.size();
                         }
-                        if (qCount == 0 || inFlightCount + 2 < poolCapacity) break;
+                        if (qCount == 0 || inFlightCount + 1 < poolCapacity) break;
                         drainReadyAsync(true);
                     }
                 } else {
@@ -720,7 +721,7 @@ struct NvencEncoder::Impl {
             } else if (st == NV_ENC_SUCCESS) {
                 inFlightByPts[static_cast<uint64_t>(item.pts100ns)].push_back(
                     {mapRes.mappedResource, item.poolIndex, item.pts100ns});
-                outWriteIdx = (outWriteIdx + 1) % kOutputRingSize;
+                outWriteIdx = (outWriteIdx + 1) % outputRingCount;
                 PendingOutput queued{};
                 queued.bitstream = outPtr;
                 queued.bufIndex = usedBufIdx;
@@ -740,7 +741,7 @@ struct NvencEncoder::Impl {
             } else if (st == NV_ENC_ERR_NEED_MORE_INPUT) {
                 inFlightByPts[static_cast<uint64_t>(item.pts100ns)].push_back(
                     {mapRes.mappedResource, item.poolIndex, item.pts100ns});
-                outWriteIdx = (outWriteIdx + 1) % kOutputRingSize;
+                outWriteIdx = (outWriteIdx + 1) % outputRingCount;
                 PendingOutput queued{};
                 queued.bitstream = outPtr;
                 queued.bufIndex = usedBufIdx;
@@ -1130,7 +1131,7 @@ HRESULT NvencEncoder::Initialize(
     // then pre-register all VideoProcessor D3D11 textures (zero-copy!).
     const size_t activeLa = encCfg.rcParams.enableLookahead ? encCfg.rcParams.lookaheadDepth : 0u;
     const size_t tfMargin = m_temporalFilterActive ? 6u : 0u;
-    const size_t neededSlots = std::clamp<size_t>(activeLa + m_actualBFrames + tfMargin + 8u, VideoProcessor::kPoolSize, VideoProcessor::kMaxPoolSize);
+    const size_t neededSlots = std::clamp<size_t>(activeLa + m_actualBFrames + tfMargin + 4u, VideoProcessor::kPoolSize, VideoProcessor::kMaxPoolSize);
     HRESULT poolHr = videoProcessor->EnsurePoolCapacity(neededSlots);
     if (FAILED(poolHr)) {
         Shutdown();
@@ -1138,6 +1139,7 @@ HRESULT NvencEncoder::Initialize(
     }
     const size_t actualPoolSize = videoProcessor->PoolSize();
     m_impl->poolCapacity = actualPoolSize;
+    m_impl->outputRingCount = std::clamp<size_t>(actualPoolSize, 4u, Impl::kOutputRingSize);
     m_impl->inFlightByPts.clear();
 
     for (size_t i = 0; i < actualPoolSize; ++i) {
@@ -1161,8 +1163,8 @@ HRESULT NvencEncoder::Initialize(
         m_impl->regMap[tex] = {reg.registeredResource, config.encWidth, config.encHeight};
     }
 
-    // 6. Create output bitstream ring (and async completion events when supported)
-    for (size_t i = 0; i < Impl::kOutputRingSize; ++i) {
+    // 6. Create dynamically sized output bitstream ring (avoids pinning 64x ~8MB = ~538 MB RAM on RTX 50-series!)
+    for (size_t i = 0; i < m_impl->outputRingCount; ++i) {
         NV_ENC_CREATE_BITSTREAM_BUFFER cb{};
         cb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         st = lib.fn.nvEncCreateBitstreamBuffer(m_impl->session, &cb);
@@ -1344,6 +1346,7 @@ void NvencEncoder::Shutdown() {
     }
     m_impl->eosEventRegistered = false;
     m_impl->asyncMode = false;
+    m_impl->outputRingCount = 4;
     m_impl->outWriteIdx = 0;
     m_impl->outQueue.clear();
     m_impl->device.Reset();

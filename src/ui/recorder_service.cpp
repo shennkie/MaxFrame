@@ -1372,6 +1372,7 @@ void RecorderService::SessionThreadMain() {
         EmitJson(BuildClipsJson());
         if (mmCapTask) AvRevertMmThreadCharacteristics(mmCapTask);
         winrt::uninit_apartment();
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
     };
 
     const auto adapters = EnumerateAdapters();

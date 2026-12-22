@@ -64,7 +64,7 @@ struct CropRectUv {
 // - 12-slot NVENC-registered surface pool with explicit release tracking
 class VideoProcessor {
 public:
-    static constexpr size_t kPoolSize = 8;
+    static constexpr size_t kPoolSize = 4;
     static constexpr size_t kMaxPoolSize = 64;
 
     VideoProcessor() = default;
