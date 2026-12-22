@@ -1430,4 +1430,36 @@ float AudioEngine::TrackPeakDb(uint32_t trackIndex) const {
     return m_tracks[trackIndex]->dsp.ConsumePeakDb();
 }
 
+std::vector<AudioTrackSpec> BuildAudioTrackSpecsFromRouting(const AudioRoutingParams& p) {
+    const uint32_t bps = std::clamp<uint32_t>(p.audioBitrateKbps, 96u, 320u) * 1000u;
+    const bool hasAppFilter = !p.includeExe.empty() || !p.excludeExe.empty();
+
+    std::vector<AudioTrackSpec> sources;
+    if (p.audioSystem && !hasAppFilter) {
+        sources.push_back({AudioTrackMode::SystemLoopback, L"SystemAudio", 0, L"", L"", -1, bps, p.codec, {}});
+    }
+    if (!p.includeExe.empty()) {
+        sources.push_back({AudioTrackMode::ProcessInclude, L"Game_" + p.includeExe, 0, p.includeExe, L"", -1, bps, p.codec, {}});
+    }
+    if (!p.excludeExe.empty()) {
+        sources.push_back({AudioTrackMode::ProcessExclude, L"Excl_" + p.excludeExe, 0, p.excludeExe, L"", -1, bps, p.codec, {}});
+    }
+    if (p.audioMic) {
+        TrackDspConfig md = p.micDsp;
+        md.muted = p.micMuted;
+        sources.push_back({AudioTrackMode::Microphone, L"Microphone", 0, L"", p.audioMicId, p.audioMicIndex, bps, p.codec, md});
+    }
+    if (sources.empty()) {
+        return {};
+    }
+
+    std::vector<AudioTrackSpec> specs;
+    specs.reserve(sources.size() + (p.audioMaster ? 1 : 0));
+    if (p.audioMaster) {
+        specs.push_back({AudioTrackMode::MasterMix, L"MasterMix", 0, L"", L"", -1, bps, p.codec, {}});
+    }
+    for (auto& s : sources) specs.push_back(std::move(s));
+    return specs;
+}
+
 } // namespace zerocap

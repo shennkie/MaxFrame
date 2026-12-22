@@ -72,6 +72,7 @@ public:
     void AddChapter(int64_t pts100ns, const std::string& title);
     void UpdateHdrLightLevel(uint16_t maxCll, uint16_t maxFall);
     void SetHybridFlatMoov(bool enable);
+    void SetResetOnSave(bool enable);
 
     // Saves buffered GOP-aligned window (optionally capped to last maxDurationSec if > 0).
     ReplaySaveResult SaveReplay(const std::wstring& path, double maxDurationSec = 0.0);

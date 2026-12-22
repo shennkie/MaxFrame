@@ -75,9 +75,24 @@ struct AudioTrackInfo {
     std::vector<uint8_t> flacStreamInfo;
 };
 
+struct AudioRoutingParams {
+    bool audioMaster = true;
+    bool audioSystem = true;
+    bool audioMic = false;
+    bool micMuted = false;
+    std::wstring audioMicId;
+    int audioMicIndex = -1;
+    uint32_t audioBitrateKbps = 192;
+    AudioCodec codec = AudioCodec::AacLc;
+    std::wstring includeExe;
+    std::wstring excludeExe;
+    TrackDspConfig micDsp;
+};
+
 std::vector<AudioEndpointInfo> EnumerateAudioEndpoints(bool captureDevices);
 bool ProbeAacEncoder(std::wstring& outName);
 std::vector<DWORD> ResolvePidsByExeName(const std::wstring& exeName);
+std::vector<AudioTrackSpec> BuildAudioTrackSpecsFromRouting(const AudioRoutingParams& p);
 
 // Pure C++20 zero-cable multi-track WASAPI audio engine (up to 6 discrete 48 kHz AAC-LC tracks):
 // - WASAPI Process Loopback (INCLUDE / EXCLUDE process trees by PID or .exe name)

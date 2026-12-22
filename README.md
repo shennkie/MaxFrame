@@ -6,7 +6,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 
 ---
 
-## Highlights (v0.7.0)
+## Highlights (v0.7.1)
 
 - **Zero In-Game Latency & 100% Anti-Cheat Safe**
   - Zero DLL injection, zero API hooking, zero kernel drivers (safe for Easy Anti-Cheat, Riot Vanguard, BattlEye, FACEIT).
@@ -53,7 +53,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-.\packaging\build_portable.ps1 -Version 0.7.0
+.\packaging\build_portable.ps1 -Version 0.7.1
 ```
 
 ### Automated Verification Suites
@@ -70,4 +70,4 @@ cmake --build build --parallel
 
 Place an empty `portable.flag` file beside `MaxFrame.exe` to store all settings in `.\Data`, clips in `.\Clips`, and temporary SSD replay cache segments in `.\Data\ReplayCache`.
 
-> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.0.
+> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.1.

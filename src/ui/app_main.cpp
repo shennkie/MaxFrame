@@ -40,6 +40,7 @@ enum MenuCmd : UINT {
     CMD_OPEN = 1001,
     CMD_TOGGLE_RECORD,
     CMD_TOGGLE_REPLAY,
+    CMD_TOGGLE_DESKTOP,
     CMD_SAVE_REPLAY,
     CMD_SAVE_30S,
     CMD_BOOKMARK,
@@ -127,6 +128,7 @@ void UpdateTrayIconForState(AppCtx* ctx, zerocap::SessionState st) {
     if (!ctx || !ctx->nid.hWnd) return;
     const bool isRec = (st == zerocap::SessionState::Recording || st == zerocap::SessionState::BothActive);
     const bool isRply = (st == zerocap::SessionState::ReplayActive || st == zerocap::SessionState::BothActive);
+    const bool isArmed = (st == zerocap::SessionState::ReplayArmed);
 
     if (isRec) {
         ctx->nid.hIcon = ctx->iconRec ? ctx->iconRec : ctx->iconIdle;
@@ -134,6 +136,9 @@ void UpdateTrayIconForState(AppCtx* ctx, zerocap::SessionState st) {
     } else if (isRply) {
         ctx->nid.hIcon = ctx->iconReplay ? ctx->iconReplay : ctx->iconIdle;
         wcscpy_s(ctx->nid.szTip, L"MaxFrame — Instant Replay Active");
+    } else if (isArmed) {
+        ctx->nid.hIcon = ctx->iconIdle;
+        wcscpy_s(ctx->nid.szTip, L"MaxFrame — Replay Armed (Waiting for Game)");
     } else {
         ctx->nid.hIcon = ctx->iconIdle;
         wcscpy_s(ctx->nid.szTip, L"MaxFrame — Hardware Replay for NVIDIA GPUs (Idle)");
@@ -146,11 +151,14 @@ void ShowTrayMenu(HWND hwnd, AppCtx* ctx) {
     const auto st = ctx->service->State();
     const bool isRec = (st == zerocap::SessionState::Recording || st == zerocap::SessionState::BothActive);
     const bool isRply = (st == zerocap::SessionState::ReplayActive || st == zerocap::SessionState::BothActive);
+    const bool isArmed = (st == zerocap::SessionState::ReplayArmed);
+    const bool recDesk = ctx->service->GetSettings().recordDesktop;
 
     AppendMenuW(menu, MF_STRING, CMD_OPEN, L"Open MaxFrame Studio");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_TOGGLE_RECORD, isRec ? L"Stop Recording (Alt+F9)" : L"Start Recording (Alt+F9)");
-    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_REPLAY, isRply ? L"Stop Instant Replay (Alt+Shift+F10)" : L"Start Instant Replay (Alt+Shift+F10)");
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_REPLAY, (isRply || isArmed) ? L"Stop Instant Replay (Alt+Shift+F10)" : L"Start Instant Replay (Alt+Shift+F10)");
+    AppendMenuW(menu, MF_STRING | (recDesk ? MF_CHECKED : MF_UNCHECKED), CMD_TOGGLE_DESKTOP, L"Record Desktop (When No Game)");
     AppendMenuW(menu, isRply ? MF_STRING : (MF_STRING | MF_GRAYED), CMD_SAVE_REPLAY, L"Save Full Replay (F10)");
     AppendMenuW(menu, isRply ? MF_STRING : (MF_STRING | MF_GRAYED), CMD_SAVE_30S, L"Save Last 30 Seconds");
     AppendMenuW(menu, (isRec || isRply) ? MF_STRING : (MF_STRING | MF_GRAYED), CMD_BOOKMARK, L"Bookmark Highlight (Alt+B)");
@@ -221,20 +229,13 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         ctx->hud->SetReplayTimer(ctx->service->BufferedDurationSec(), ctx->service->ActiveReplayWindowSec());
                     }
                 }
-                if (st == zerocap::SessionState::Idle) {
+                if (st == zerocap::SessionState::Idle || st == zerocap::SessionState::ReplayArmed) {
                     if ((ctx->pollTick % 3 == 0) && ctx->webview && ctx->webview->IsOpen()) {
                         ctx->webview->PostJson(ctx->service->BuildStateJson());
                     }
-                    if ((ctx->pollTick % 2 == 0) && ctx->service->GetSettings().autoStartReplayOnGame) {
-                        const auto g = zerocap::DetectActiveGame();
-                        if (!g.isGame) {
-                            ctx->lastAutoStartedPid = 0;
-                        } else if (g.pid != ctx->lastAutoStartedPid) {
-                            // Auto-start once per game PID so manual Stop isn't fought every 2 seconds!
-                            ctx->lastAutoStartedPid = g.pid;
-                            ctx->service->ToggleReplay();
-                        }
-                    }
+                }
+                if (ctx->pollTick % 2 == 0) {
+                    ctx->service->OnGamePollTick();
                 }
             }
             return 0;
@@ -248,9 +249,10 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND:
             switch (LOWORD(wp)) {
                 case CMD_OPEN:          ctx->webview->Open(nullptr); break;
-                case CMD_TOGGLE_RECORD: ctx->service->ToggleRecord(); break;
-                case CMD_TOGGLE_REPLAY: ctx->service->ToggleReplay(); break;
-                case CMD_SAVE_REPLAY:   ctx->service->SaveReplayNow(0.0); break;
+                case CMD_TOGGLE_RECORD:  ctx->service->ToggleRecord(); break;
+                case CMD_TOGGLE_REPLAY:  ctx->service->ToggleReplay(); break;
+                case CMD_TOGGLE_DESKTOP: ctx->service->ToggleDesktopCapture(); break;
+                case CMD_SAVE_REPLAY:    ctx->service->SaveReplayNow(0.0); break;
                 case CMD_SAVE_30S:      ctx->service->SaveReplayNow(30.0); break;
                 case CMD_BOOKMARK:      ctx->service->AddBookmarkNow(); break;
                 case CMD_MUTE_MIC:      ctx->service->ToggleMicMute(); break;
@@ -363,7 +365,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ctx.hotkeys = &hotkeys;
     ctx.hud = &hud;
 
-    service.Initialize();
+    service.Initialize(!isProbeMode);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -410,7 +412,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     if (!isProbeMode) {
         SetTimer(trayHwnd, kMainPollTimerId, 1000, nullptr);
-        hotkeys.Register(trayHwnd, service.GetSettings().hotkeys,
+        hotkeys.Register(trayHwnd, service.GetEffectiveHotkeyConfig(),
             [&service](zerocap::HotkeyAction a) {
                 switch (a) {
                     case zerocap::HotkeyAction::ToggleRecord: service.ToggleRecord(); break;
@@ -421,6 +423,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             },
             [&service](bool pressed) { service.SetPttActive(pressed); });
+        service.SetHotkeyConfigCallback([&hotkeys](const zerocap::HotkeyConfig& hc) {
+            hotkeys.UpdateConfig(hc);
+        });
     }
 
     LARGE_INTEGER qpcReady{};

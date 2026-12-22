@@ -317,8 +317,11 @@ void CaptureDda::UpdateCursorShape(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
 }
 
 void CaptureDda::CompositeCursorOntoSlot(FrameSlot& slot, uint32_t texW, uint32_t texH) {
-    if (!m_captureCursor.load(std::memory_order_acquire) || !m_cursorVisible || !m_cursorSrv || !m_cursorReady || !slot.texture) {
+    if (!m_captureCursor.load(std::memory_order_acquire) || !m_cursorVisible || !m_cursorSrv || !slot.texture) {
         return;
+    }
+    if (!m_cursorReady) {
+        if (FAILED(InitCursorPipeline()) || !m_cursorReady) return;
     }
     D3D11_TEXTURE2D_DESC cd{};
     m_cursorTex->GetDesc(&cd);

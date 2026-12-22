@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.7.0",
+    [string]$Version = "0.7.1",
     [string]$BuildDir = "$PSScriptRoot\..\build",
     [string]$DistDir  = "$PSScriptRoot\..\dist"
 )
@@ -42,13 +42,11 @@ Usage:
 - Launch MaxFrame.exe --minimized to start straight in the system tray.
 - Advanced CLI / benchmark / QA utility is located in .\tools\maxframe_cli.exe.
 
-Key Features (v0.7.0 MaxFrame Rebrand, Streamlined Studio UX & Smart Discord Export Guard):
-- MaxFrame Brand & Multi-Resolution Icon Suite: custom obsidian-carbon + electric-lime twin-blade M emblem embedded across Desktop/Explorer (.ico 16-256px), Window Titlebar mini-icon, Taskbar, System Tray status states (Idle / Cyan Replay / Red Record), and Studio SVG header.
-- Streamlined Studio UX (100% of Features & Settings Preserved): big video stage on the left, calm Your Clips rail on the right, prominent Play button + direct one-click Slow-Mo speed strip (0.1x-2x + SFX Focus + Tune popover), contextual Trim & Discord/Share drawers, single-bar consolidated capture controls (Replay ON, split Save Clip F10 menu, Record), clickable live telemetry/target pill, and clean Simple + expandable Advanced NVENC Pro settings.
-- Upfront Discord / Social Export Feasibility Guard: validates clip/range duration against target file size (8/10/25/50/100 MB) BEFORE encoding both in the live UI banner (with one-click Auto-Select 45s helper) and inside C++ ExportForDiscord(), eliminating wasted multi-pass loops and reporting exact Pass X/3 progress.
-- Zero-Flicker OLED / 240Hz G-SYNC / RTX 50-Series Stability: disables Chromium DirectComposition MPO overlays in WebView2, eliminates hidden VU CSS animation bursts, skips redundant Studio DOM repaints (1 Hz telemetry), stops failed-window WGC lock retry loops, prefers native DuplicateOutput on SDR monitors, and recovers transient DXGI_ERROR_ACCESS_LOST in-place.
-- Real-Time AudioWorklet Slow-Motion Studio Engine: Auto Cinema speed-adaptive DSP (WSOLA 0.70x-2.00x, 8-Tap Lanczos4 0.42x-0.69x, Bullet-Time 4-Voice Polyphonic One-Shot SFX Engine 0.10x-0.41x) + Look-Ahead Zero-Phase Gunshot/SFX Focus + Rate-PLL + 48 kHz Float32 WAV streaming.
-- Pure Fixed-Function NVENC ASIC defaults (1-Pass, 0% CUDA/3D contention, WDDM Priority 0 + MMCSS Capture + Win11 EcoQoS), Zero-Latency DXGI DDA, Screen Overlay HUD OFF by default, Frame-Accurate A/V Sync across FPS swings, Choice of Zero-Wear RAM Ring Buffer (default) or Optional Coalesced SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
+Key Features (v0.7.1 Auto-Start Fix, Game-Only Replay Mode & Complete Settings Audit):
+- Windows Auto-Start Fix: Start with Windows (HKCU\...\Run\MaxFrame) now works in both Portable and Installed modes and re-syncs automatically on launch when moved or upgraded.
+- Game-Only Instant Replay (Default) + Desktop Capture Toggle: new Game Only / Desktop: ON toggle right next to Instant Replay. In Game Only mode, Replay arms and stays idle (0% GPU/CPU capture) until a game launches, auto-starts when a game is detected, and pauses back to Armed ~3s after the game closes.
+- Complete Settings Audit & Live Hot-Apply: fixed Record Microphone recording when unchecked (hard-mutes live + cleanly drops/adds Microphone track), fixed audio track topology (no forced SystemLoopback when muted, no double-volume leak with Include/Exclude app filters), added real Push-to-Talk key picker (V, Caps Lock, Left Alt, Tilde, Mouse 4/5) with Raw Input modifier support, live-updated cursor/highlight/reset/chimes/quota, auto-restarted Replay on structural changes, and guarded early UI saves against overwriting monitor/mic/app selections.
+- MaxFrame Brand & Multi-Resolution Icon Suite, Streamlined Studio UX (100% of Features & Settings Preserved), Upfront Discord Feasibility Guard, Zero-Flicker OLED/240Hz Stability, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
 - Includes BUILD_REPLICA_PROMPT.txt: complete AI architecture prompt to rebuild an exact replica of MaxFrame v$cleanVer.
 
 Default Non-Swallowing Raw Input Hotkeys:

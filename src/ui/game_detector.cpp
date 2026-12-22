@@ -35,6 +35,7 @@ bool IsIgnoredProcess(const std::wstring& exeLower) {
         L"gameoverlayui.exe", L"nvidia overlay.exe", L"nvcontainer.exe", L"gamebar.exe", L"overwolf.exe",
         L"wallpaper32.exe", L"wallpaper64.exe",
         L"code.exe", L"devenv.exe", L"windowsterminal.exe",
+        L"maxframe.exe", L"maxframe_cli.exe",
         L"zerocap.exe", L"zerocap_cli.exe", L"vlc.exe", L"mpv.exe", L"spotify.exe", L"notepad.exe"
     };
     for (const auto* ig : kIgnore) {
@@ -163,6 +164,23 @@ bool IsKnownGameExe(const std::wstring& exeName) {
         if (l == g) return true;
     }
     return false;
+}
+
+bool IsIgnoredGameExe(const std::wstring& exeName) {
+    if (exeName.empty()) return true;
+    return IsIgnoredProcess(ToLower(exeName));
+}
+
+bool IsProcessAlive(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD exitCode = 0;
+    const BOOL ok = GetExitCodeProcess(hProc, &exitCode);
+    CloseHandle(hProc);
+    return ok && exitCode == STILL_ACTIVE;
 }
 
 DetectedGame DetectForegroundGame() {

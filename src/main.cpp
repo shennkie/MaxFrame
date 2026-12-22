@@ -1207,6 +1207,74 @@ int RunQaSuite(const std::wstring& outDir) {
                     okShort.estVideoKbps, okBig.estVideoKbps);
                 if (!fOk) allOk = false;
             }
+
+            // [3g] Settings Audit (Audio Tracks, PTT Gate, LALT PTT, MaxFrame Self-Ignore)
+            {
+                zerocap::AudioRoutingParams p1{};
+                p1.audioMaster = true; p1.audioSystem = true; p1.audioMic = false;
+                const auto t1 = zerocap::BuildAudioTrackSpecsFromRouting(p1);
+                const bool c1 = (t1.size() == 2 && t1[0].mode == zerocap::AudioTrackMode::MasterMix &&
+                                 t1[1].mode == zerocap::AudioTrackMode::SystemLoopback);
+
+                zerocap::AudioRoutingParams p2{};
+                p2.audioMaster = true; p2.audioSystem = false; p2.audioMic = false;
+                const auto t2 = zerocap::BuildAudioTrackSpecsFromRouting(p2);
+                const bool c2 = t2.empty();
+
+                zerocap::AudioRoutingParams p3{};
+                p3.audioMaster = true; p3.audioSystem = true; p3.audioMic = true; p3.excludeExe = L"discord.exe";
+                const auto t3 = zerocap::BuildAudioTrackSpecsFromRouting(p3);
+                const bool c3 = (t3.size() == 3 &&
+                                 t3[0].mode == zerocap::AudioTrackMode::MasterMix &&
+                                 t3[1].mode == zerocap::AudioTrackMode::ProcessExclude &&
+                                 t3[2].mode == zerocap::AudioTrackMode::Microphone);
+
+                zerocap::AudioRoutingParams p4{};
+                p4.audioMaster = false; p4.audioSystem = false; p4.audioMic = true;
+                const auto t4 = zerocap::BuildAudioTrackSpecsFromRouting(p4);
+                const bool c4 = (t4.size() == 1 && t4[0].mode == zerocap::AudioTrackMode::Microphone);
+
+                zerocap::TrackDspProcessor pttDsp;
+                pttDsp.Reset(48000);
+                zerocap::TrackDspConfig pc{};
+                pc.pushToTalk = true;
+                pc.highPass80Hz = false;
+                pc.compressorEnabled = false;
+                pttDsp.SetConfig(pc);
+                pttDsp.SetPttActive(false);
+                std::vector<int16_t> closedBuf(480 * 2, 10000);
+                for (int b = 0; b < 8; ++b) pttDsp.ProcessStereoInPlace(closedBuf.data(), 480);
+                double closedSq = 0.0;
+                for (int16_t s : closedBuf) { const double v = s / 32768.0; closedSq += v * v; }
+                const double closedRms = std::sqrt(closedSq / closedBuf.size());
+
+                pttDsp.SetPttActive(true);
+                std::vector<int16_t> openBuf(480 * 2, 10000);
+                for (int b = 0; b < 8; ++b) pttDsp.ProcessStereoInPlace(openBuf.data(), 480);
+                double openSq = 0.0;
+                for (int16_t s : openBuf) { const double v = s / 32768.0; openSq += v * v; }
+                const double openRms = std::sqrt(openSq / openBuf.size());
+
+                // Verify Left Alt modifier PTT works in HotkeyManager
+                int pttEvents = 0; bool lastPtt = false;
+                zerocap::HotkeyManager hm;
+                zerocap::HotkeyConfig hc{};
+                hc.pushToTalk = {VK_LMENU, false, false, false, true};
+                hm.Register(nullptr, hc, nullptr, [&](bool down) { ++pttEvents; lastPtt = down; });
+                hm.ProcessKeyEvent(VK_LMENU, true, false, true, false);
+                const bool laltDownOk = (pttEvents == 1 && lastPtt);
+                hm.ProcessKeyEvent(VK_LMENU, false, false, false, false);
+                const bool laltUpOk = (pttEvents == 2 && !lastPtt);
+
+                const bool ignoreOk = zerocap::IsIgnoredGameExe(L"MaxFrame.exe") &&
+                                      zerocap::IsIgnoredGameExe(L"maxframe_cli.exe") &&
+                                      !zerocap::IsIgnoredGameExe(L"r5apex.exe");
+                const bool ok3g = c1 && c2 && c3 && c4 && (closedRms < 0.005) && (openRms > 0.15) &&
+                                  laltDownOk && laltUpOk && ignoreOk;
+                std::wprintf(L"  [3g] Settings Audit (Tracks/PTT/Ignore)   : %s (t=%d/%d/%d/%d, ptt=%.4f/%.3f, lalt=%d/%d, ign=%d)\n",
+                    ok3g ? L"PASS" : L"FAIL", c1, c2, c3, c4, closedRms, openRms, laltDownOk, laltUpOk, ignoreOk);
+                if (!ok3g) allOk = false;
+            }
         }
     }
 

@@ -18,6 +18,12 @@ struct DetectedGame {
 // Returns true if exeName matches a known popular PC game executable (case-insensitive).
 bool IsKnownGameExe(const std::wstring& exeName);
 
+// Returns true if exeName is on the internal non-game ignore list (browsers, editors, MaxFrame, etc.).
+bool IsIgnoredGameExe(const std::wstring& exeName);
+
+// Returns true if a process with the given PID is still running (handles anti-cheat ACCESS_DENIED safely).
+bool IsProcessAlive(DWORD pid);
+
 // Lightweight foreground fullscreen/borderless game detector (zero DLL injection).
 // Detects games covering a monitor's full bounds and excludes Windows shell/browsers/editors.
 DetectedGame DetectForegroundGame();

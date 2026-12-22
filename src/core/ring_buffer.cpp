@@ -679,6 +679,11 @@ void RingBuffer::SetHybridFlatMoov(bool enable) {
     m_hybridFlatMoov = enable;
 }
 
+void RingBuffer::SetResetOnSave(bool enable) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_resetOnSave = enable;
+}
+
 void RingBuffer::EvictLocked(std::vector<std::shared_ptr<DiskSegment>>& toRelease) {
     if (m_storageMode == ReplayStorageMode::Disk) {
         EvictDiskLocked(toRelease);

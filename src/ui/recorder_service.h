@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/audio_dsp.h"
+#include "core/audio_wasapi.h"
 #include "core/dxgi_adapter.h"
 #include "core/nvenc_encoder.h"
 #include "core/video_processor.h"
@@ -63,7 +64,8 @@ struct AppSettings {
     bool chimesEnabled = true;
     bool hudEnabled = false;             // OFF by default — never disturbs Direct Flip / MPO!
     bool autoDetectGames = true;
-    bool autoStartReplayOnGame = false;
+    bool recordDesktop = false;          // Default Game Only — waits for a game before starting Instant Replay
+    bool autoStartReplayOnGame = true;
     bool startWithWindows = false;
     bool autoStartReplayOnLaunch = false;
     double maxClipsGb = 0.0;             // 0 = unlimited
@@ -83,13 +85,15 @@ struct AppSettings {
 
     // Raw Input customizable hotkeys
     HotkeyConfig hotkeys;
+    std::wstring pttKey = L"V";          // "V", "CAPS", "LALT", "TILDE", "MOUSE4", "MOUSE5"
 
-    int settingsVersion = 5;
+    int settingsVersion = 6;
     std::wstring updateRepo = L"shennkie/MaxFrame";
 };
 
 enum class SessionState {
     Idle,
+    ReplayArmed,
     Recording,
     ReplayActive,
     BothActive
@@ -99,6 +103,7 @@ class RecorderService {
 public:
     using JsonEventCallback = std::function<void(const std::wstring& json)>;
     using StatusCallback = std::function<void(SessionState state, bool micMuted, const std::wstring& toast)>;
+    using HotkeyConfigCallback = std::function<void(const HotkeyConfig& cfg)>;
 
     RecorderService();
     ~RecorderService();
@@ -106,11 +111,12 @@ public:
     RecorderService(const RecorderService&) = delete;
     RecorderService& operator=(const RecorderService&) = delete;
 
-    void Initialize();
+    void Initialize(bool syncStartupReg = true);
     void Shutdown();
 
     void SetEventCallback(JsonEventCallback cb);
     void SetStatusCallback(StatusCallback cb);
+    void SetHotkeyConfigCallback(HotkeyConfigCallback cb);
 
     std::wstring ClipsDir() const;
     bool IsPortableMode() const { return m_portableMode; }
@@ -125,6 +131,10 @@ public:
     static bool IsValidClipBasename(const std::wstring& name);
     bool ToggleRecord();
     bool ToggleReplay();
+    bool ToggleDesktopCapture();
+    void OnGamePollTick();
+    HotkeyConfig GetEffectiveHotkeyConfig() const;
+    static std::vector<AudioTrackSpec> BuildAudioTrackSpecs(const AppSettings& cfg, bool micMuted);
     bool SaveReplayNow(double lastSeconds = 0.0);
     bool SaveDiscordProxyNow();
     bool AddBookmarkNow();
@@ -172,7 +182,9 @@ private:
     bool ValidateClipBasename(const std::wstring& name, std::wstring& outFullPath) const;
     void LoadSettings();
     void SaveSettings() const;
-    void ApplyAutoStartRegistry(bool enable) const;
+    bool ApplyAutoStartRegistry(bool enable) const;
+    SessionState ComputeStateLocked() const;
+    void RestartReplaySessionFromBg();
     bool HasUiListener() const;
     void EmitJson(const std::wstring& json);
     void NotifyStatus(const std::wstring& toast = L"");
@@ -197,12 +209,22 @@ private:
     mutable std::mutex m_cbMutex;
     JsonEventCallback m_onJsonEvent;
     StatusCallback m_onStatus;
+    HotkeyConfigCallback m_onHotkeyConfig;
 
     std::mutex m_sessionMutex;
     std::thread m_sessionThread;
     std::atomic<bool> m_sessionActive{false};
     std::atomic<bool> m_recordWanted{false};
     std::atomic<bool> m_replayWanted{false};
+    std::atomic<bool> m_replayArmed{false};
+    std::atomic<bool> m_restartReplayPending{false};
+    std::atomic<bool> m_disarmToArmedPending{false};
+    std::atomic<bool> m_cursorCaptureLive{true};
+    std::atomic<bool> m_autoHighlightLive{false};
+    std::atomic<bool> m_resetOnSaveLive{false};
+    std::atomic<DWORD> m_trackedGamePid{0};
+    std::atomic<DWORD> m_userDisarmedGamePid{0};
+    std::atomic<ULONGLONG> m_noGameSinceTick{0};
     std::atomic<bool> m_stopFlag{false};
     std::atomic<bool> m_saveReplayFlag{false};
     std::atomic<bool> m_saveDiscordProxyFlag{false};

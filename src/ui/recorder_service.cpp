@@ -271,7 +271,7 @@ RecorderService::~RecorderService() {
     Shutdown();
 }
 
-void RecorderService::Initialize() {
+void RecorderService::Initialize(bool syncStartupReg) {
     const std::wstring exeDir = GetExeDir();
     const std::wstring flagPath = exeDir + L"\\portable.flag";
     m_portableMode = (GetFileAttributesW(flagPath.c_str()) != INVALID_FILE_ATTRIBUTES);
@@ -302,8 +302,15 @@ void RecorderService::Initialize() {
     LoadSettings();
     {
         const auto s = GetSettings();
+        m_cursorCaptureLive.store(s.captureCursor, std::memory_order_release);
+        m_autoHighlightLive.store(s.autoHighlightMode != L"off", std::memory_order_release);
+        m_resetOnSaveLive.store(s.resetOnSave, std::memory_order_release);
         if (!s.customClipsDir.empty() && GetFileAttributesW(s.customClipsDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
             m_clipsDir = s.customClipsDir;
+        }
+        // Re-sync HKCU Run key on every real launch (keeps moved/upgraded portable builds working!).
+        if (syncStartupReg && s.startWithWindows) {
+            ApplyAutoStartRegistry(true);
         }
         // Clean up any orphaned SSD replay temp segments left by a prior hard crash/power loss.
         RingBuffer::CleanupStaleDiskCache(m_appDataDir + L"\\ReplayCache");
@@ -423,6 +430,11 @@ void RecorderService::SetEventCallback(JsonEventCallback cb) {
 void RecorderService::SetStatusCallback(StatusCallback cb) {
     std::lock_guard<std::mutex> lock(m_cbMutex);
     m_onStatus = std::move(cb);
+}
+
+void RecorderService::SetHotkeyConfigCallback(HotkeyConfigCallback cb) {
+    std::lock_guard<std::mutex> lock(m_cbMutex);
+    m_onHotkeyConfig = std::move(cb);
 }
 
 bool RecorderService::HasUiListener() const {
@@ -563,9 +575,12 @@ void RecorderService::LoadSettings() {
         getB("chimesEnabled", m_settings.chimesEnabled);
         getB("hudEnabled", m_settings.hudEnabled);
         getB("autoDetectGames", m_settings.autoDetectGames);
+        getB("recordDesktop", m_settings.recordDesktop);
         getB("autoStartReplayOnGame", m_settings.autoStartReplayOnGame);
         getB("startWithWindows", m_settings.startWithWindows);
         getB("autoStartReplayOnLaunch", m_settings.autoStartReplayOnLaunch);
+        getS("pttKey", m_settings.pttKey);
+        if (m_settings.pttKey.empty()) m_settings.pttKey = L"V";
         getD("maxClipsGb", m_settings.maxClipsGb);
         getS("customClipsDir", m_settings.customClipsDir);
         getB("audioMaster", m_settings.audioMaster);
@@ -611,7 +626,14 @@ void RecorderService::LoadSettings() {
             m_settings.instantDiscordProxy = false;
             migrated = true;
         }
-        m_settings.settingsVersion = 5;
+        // One-time v0.7.1 migration (settingsVersion <= 5):
+        // sets Game-Only Instant Replay default (recordDesktop=false) and autoStartReplayOnGame=true.
+        if (loadedVersion < 6) {
+            m_settings.recordDesktop = false;
+            m_settings.autoStartReplayOnGame = true;
+            migrated = true;
+        }
+        m_settings.settingsVersion = 6;
     } catch (...) {}
     if (migrated) {
         SaveSettings();
@@ -634,40 +656,79 @@ void RecorderService::SaveSettings() const {
     }
 }
 
-void RecorderService::ApplyAutoStartRegistry(bool enable) const {
-    if (m_portableMode) return;
+bool RecorderService::ApplyAutoStartRegistry(bool enable) const {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return;
+        return false;
     }
+    bool ok = true;
     if (enable) {
         wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --minimized";
-        RegSetValueExW(hKey, L"MaxFrame", 0, REG_SZ,
-                       reinterpret_cast<const BYTE*>(cmd.c_str()),
-                       static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-    } else {
-        RegDeleteValueW(hKey, L"MaxFrame");
+        const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            RegCloseKey(hKey);
+            return false;
+        }
+        std::wstring cmd = L"\"" + std::wstring(exe, len) + L"\" --minimized";
+        ok = (RegSetValueExW(hKey, L"MaxFrame", 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(cmd.c_str()),
+                             static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
         RegDeleteValueW(hKey, L"ZeroCap");
+    } else {
+        const LSTATUS s1 = RegDeleteValueW(hKey, L"MaxFrame");
+        RegDeleteValueW(hKey, L"ZeroCap");
+        ok = (s1 == ERROR_SUCCESS || s1 == ERROR_FILE_NOT_FOUND);
     }
     RegCloseKey(hKey);
+    return ok;
+}
+
+HotkeyConfig RecorderService::GetEffectiveHotkeyConfig() const {
+    const AppSettings s = GetSettings();
+    HotkeyConfig hc = s.hotkeys;
+    uint32_t pttVk = 0;
+    if (s.pttKey == L"V") pttVk = 'V';
+    else if (s.pttKey == L"CAPS") pttVk = VK_CAPITAL;
+    else if (s.pttKey == L"LALT") pttVk = VK_LMENU;
+    else if (s.pttKey == L"TILDE") pttVk = VK_OEM_3;
+    else if (s.pttKey == L"MOUSE4") pttVk = VK_XBUTTON1;
+    else if (s.pttKey == L"MOUSE5") pttVk = VK_XBUTTON2;
+    else if (s.pttKey.size() == 1) pttVk = static_cast<uint32_t>(std::towupper(s.pttKey[0]));
+    hc.pushToTalk = HotkeyBinding{pttVk, false, false, false, (s.audioMic && s.micDsp.pushToTalk && pttVk != 0)};
+    return hc;
+}
+
+std::vector<AudioTrackSpec> RecorderService::BuildAudioTrackSpecs(const AppSettings& cfg, bool micMuted) {
+    AudioRoutingParams p;
+    p.audioMaster = cfg.audioMaster;
+    p.audioSystem = cfg.audioSystem;
+    p.audioMic = cfg.audioMic;
+    p.micMuted = micMuted;
+    p.audioMicId = cfg.audioMicId;
+    p.audioMicIndex = cfg.audioMicIndex;
+    p.audioBitrateKbps = cfg.audioBitrateKbps;
+    p.codec = (cfg.audioCodec == L"flac") ? AudioCodec::Flac : AudioCodec::AacLc;
+    p.includeExe = cfg.includeExe;
+    p.excludeExe = cfg.excludeExe;
+    p.micDsp = cfg.micDsp;
+    return BuildAudioTrackSpecsFromRouting(p);
 }
 
 void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
     bool regStart = false;
     bool prevRegStart = false;
-    bool pipelineSettingChanged = false;
+    bool deskMode = false;
+    bool prevDeskMode = false;
+    bool prevPtt = false;
+    bool newPtt = false;
+    bool structuralChanged = false;
+    AppSettings next;
     {
         std::lock_guard<std::mutex> lock(m_settingsMutex);
-        prevRegStart = m_settings.startWithWindows;
-        const auto prevFpsNum = m_settings.fpsNum;
-        const auto prevFpsDen = m_settings.fpsDen;
-        const auto prevTiming = m_settings.timingMode;
-        const auto prevCodec = m_settings.codec;
-        const auto prevStorage = m_settings.replayStorageMode;
-        const auto prevCapMode = m_settings.captureMode;
-        const auto prevOutH = m_settings.outputHeight;
+        const AppSettings prev = m_settings;
+        prevRegStart = prev.startWithWindows;
+        prevDeskMode = prev.recordDesktop;
+        prevPtt = prev.micDsp.pushToTalk;
         try {
             const json j = json::parse(WToU8(jsonW));
             if (j.contains("captureMode") && j["captureMode"].is_string()) m_settings.captureMode = U8ToW(j["captureMode"].get<std::string>());
@@ -728,6 +789,7 @@ void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
             if (j.contains("chimesEnabled") && j["chimesEnabled"].is_boolean()) m_settings.chimesEnabled = j["chimesEnabled"].get<bool>();
             if (j.contains("hudEnabled") && j["hudEnabled"].is_boolean()) m_settings.hudEnabled = j["hudEnabled"].get<bool>();
             if (j.contains("autoDetectGames") && j["autoDetectGames"].is_boolean()) m_settings.autoDetectGames = j["autoDetectGames"].get<bool>();
+            if (j.contains("recordDesktop") && j["recordDesktop"].is_boolean()) m_settings.recordDesktop = j["recordDesktop"].get<bool>();
             if (j.contains("autoStartReplayOnGame") && j["autoStartReplayOnGame"].is_boolean()) m_settings.autoStartReplayOnGame = j["autoStartReplayOnGame"].get<bool>();
             if (j.contains("startWithWindows") && j["startWithWindows"].is_boolean()) m_settings.startWithWindows = j["startWithWindows"].get<bool>();
             if (j.contains("autoStartReplayOnLaunch") && j["autoStartReplayOnLaunch"].is_boolean()) m_settings.autoStartReplayOnLaunch = j["autoStartReplayOnLaunch"].get<bool>();
@@ -741,6 +803,10 @@ void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
             if (j.contains("audioCodec") && j["audioCodec"].is_string()) m_settings.audioCodec = U8ToW(j["audioCodec"].get<std::string>());
             if (j.contains("includeExe") && j["includeExe"].is_string()) m_settings.includeExe = U8ToW(j["includeExe"].get<std::string>());
             if (j.contains("excludeExe") && j["excludeExe"].is_string()) m_settings.excludeExe = U8ToW(j["excludeExe"].get<std::string>());
+            if (j.contains("pttKey") && j["pttKey"].is_string()) {
+                const std::wstring pk = U8ToW(j["pttKey"].get<std::string>());
+                if (!pk.empty()) m_settings.pttKey = pk;
+            }
             if (j.contains("micDsp") && j["micDsp"].is_object()) {
                 const auto& d = j["micDsp"];
                 if (d.contains("gainDb") && d["gainDb"].is_number()) m_settings.micDsp.gainDb = d["gainDb"].get<float>();
@@ -752,29 +818,127 @@ void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
                 if (d.contains("compressor") && d["compressor"].is_boolean()) m_settings.micDsp.compressorEnabled = d["compressor"].get<bool>();
                 if (d.contains("pushToTalk") && d["pushToTalk"].is_boolean()) m_settings.micDsp.pushToTalk = d["pushToTalk"].get<bool>();
             }
-            m_settings.settingsVersion = 5;
-            regStart = m_settings.startWithWindows;
-            pipelineSettingChanged =
-                (m_settings.fpsNum != prevFpsNum) || (m_settings.fpsDen != prevFpsDen) ||
-                (m_settings.timingMode != prevTiming) || (m_settings.codec != prevCodec) ||
-                (m_settings.replayStorageMode != prevStorage) || (m_settings.captureMode != prevCapMode) ||
-                (m_settings.outputHeight != prevOutH);
+            m_settings.settingsVersion = 6;
+            next = m_settings;
+            regStart = next.startWithWindows;
+            deskMode = next.recordDesktop;
+            newPtt = next.micDsp.pushToTalk;
+            structuralChanged =
+                (next.captureMode != prev.captureMode) || (next.monitorIndex != prev.monitorIndex) ||
+                (next.outputHeight != prev.outputHeight) || (next.codec != prev.codec) ||
+                (next.nvencPreset != prev.nvencPreset) || (next.nvencTuning != prev.nvencTuning) ||
+                (next.nvencMultipass != prev.nvencMultipass) || (next.scaleFilter != prev.scaleFilter) ||
+                (next.timingMode != prev.timingMode) || (next.rateControl != prev.rateControl) ||
+                (next.cqpQp != prev.cqpQp) || (next.fpsNum != prev.fpsNum) || (next.fpsDen != prev.fpsDen) ||
+                (next.bitrateKbps != prev.bitrateKbps) || (next.bFrames != prev.bFrames) ||
+                (next.spatialAq != prev.spatialAq) || (next.temporalAq != prev.temporalAq) ||
+                (next.lookaheadFrames != prev.lookaheadFrames) || (next.lookaheadLevel != prev.lookaheadLevel) ||
+                (next.temporalFilter != prev.temporalFilter) || (next.roiCompetitiveMode != prev.roiCompetitiveMode) ||
+                (next.tenBitSdr != prev.tenBitSdr) || (next.splitFrameAuto != prev.splitFrameAuto) ||
+                (next.hybridMp4 != prev.hybridMp4) || (next.instantDiscordProxy != prev.instantDiscordProxy) ||
+                (next.hdrMode != prev.hdrMode) || (next.toneMap != prev.toneMap) ||
+                (next.replayStorageMode != prev.replayStorageMode) ||
+                (std::abs(next.replayWindowSec - prev.replayWindowSec) > 0.1) ||
+                (next.maxRamMb != prev.maxRamMb) || (next.maxDiskMb != prev.maxDiskMb) ||
+                (next.replayDiskDir != prev.replayDiskDir) ||
+                (next.audioMaster != prev.audioMaster) || (next.audioSystem != prev.audioSystem) ||
+                (next.audioMic != prev.audioMic) || (next.audioMicId != prev.audioMicId) ||
+                (next.audioBitrateKbps != prev.audioBitrateKbps) || (next.audioCodec != prev.audioCodec) ||
+                (next.includeExe != prev.includeExe) || (next.excludeExe != prev.excludeExe);
         } catch (...) {}
     }
-    if (regStart != prevRegStart) ApplyAutoStartRegistry(regStart);
-    // Apply Mic DSP changes LIVE to the running AudioEngine immediately without restarting Replay/Record!
+
+    // Live hot-apply toggles (no session restart required)
+    m_cursorCaptureLive.store(next.captureCursor, std::memory_order_release);
+    m_autoHighlightLive.store(next.autoHighlightMode != L"off", std::memory_order_release);
+    m_resetOnSaveLive.store(next.resetOnSave, std::memory_order_release);
+
+    if (regStart != prevRegStart) {
+        const bool ok = ApplyAutoStartRegistry(regStart);
+        if (ok) {
+            EmitJson(U8ToW(json{{"type", "toast"}, {"level", "ok"},
+                {"text", regStart ? "Start with Windows enabled (HKCU Run)" : "Start with Windows disabled"}}.dump()));
+        } else {
+            EmitJson(L"{\"type\":\"toast\",\"level\":\"error\",\"text\":\"Could not update Windows Startup registry entry\"}");
+        }
+    }
+
+    // Apply Mic DSP & live mute immediately (if Record Microphone is unchecked, hard-mute right away!).
     {
-        TrackDspConfig liveDsp = GetSettings().micDsp;
-        liveDsp.muted = m_micMuted.load(std::memory_order_acquire);
+        TrackDspConfig liveDsp = next.micDsp;
+        liveDsp.muted = m_micMuted.load(std::memory_order_acquire) || !next.audioMic;
+        if (newPtt != prevPtt) {
+            m_pttActive.store(!newPtt, std::memory_order_release);
+        }
         std::lock_guard<std::mutex> al(m_audioPtrMutex);
         if (m_liveAudio && m_liveMicTrackIdx >= 0) {
             m_liveAudio->UpdateTrackDsp(static_cast<uint32_t>(m_liveMicTrackIdx), liveDsp);
+            if (newPtt != prevPtt) {
+                m_liveAudio->SetPttActive(!newPtt);
+            }
         }
     }
+
+    // Push updated PTT / hotkey config to Raw Input listener
+    {
+        HotkeyConfigCallback hcb;
+        {
+            std::lock_guard<std::mutex> lock(m_cbMutex);
+            hcb = m_onHotkeyConfig;
+        }
+        if (hcb) hcb(GetEffectiveHotkeyConfig());
+    }
+
     SaveSettings();
     EmitJson(L"{\"type\":\"settings\",\"data\":" + BuildSettingsJson() + L"}");
-    if (pipelineSettingChanged && m_sessionActive.load(std::memory_order_acquire)) {
-        EmitJson(L"{\"type\":\"toast\",\"level\":\"ok\",\"text\":\"Saved — stop and restart Replay/Record to apply new FPS, codec, or buffer mode\"}");
+
+    // Apply desktop capture mode changes to an armed/active Replay session
+    if (deskMode != prevDeskMode) {
+        bool needEmit = false;
+        std::wstring deskToast;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionMutex);
+            if (deskMode && m_replayArmed.load(std::memory_order_acquire)) {
+                m_replayArmed.store(false, std::memory_order_release);
+                m_replayWanted.store(true, std::memory_order_release);
+                m_noGameSinceTick.store(0, std::memory_order_release);
+                EnsureSessionRunningLocked();
+                m_state.store(ComputeStateLocked(), std::memory_order_release);
+                deskToast = L"Desktop capture ON — Instant Replay active";
+                needEmit = true;
+            } else if (!deskMode && m_replayWanted.load(std::memory_order_acquire) &&
+                       !DetectActiveGame().isGame &&
+                       (m_trackedGamePid.load(std::memory_order_acquire) == 0 || !IsProcessAlive(m_trackedGamePid.load(std::memory_order_acquire)))) {
+                m_replayWanted.store(false, std::memory_order_release);
+                m_replayArmed.store(true, std::memory_order_release);
+                m_trackedGamePid.store(0, std::memory_order_release);
+                m_noGameSinceTick.store(0, std::memory_order_release);
+                if (!m_recordWanted.load(std::memory_order_acquire)) {
+                    m_disarmToArmedPending.store(true, std::memory_order_release);
+                    m_stopFlag.store(true, std::memory_order_release);
+                }
+                m_state.store(ComputeStateLocked(), std::memory_order_release);
+                deskToast = L"Game Only — Replay paused until a game launches";
+                needEmit = true;
+            }
+        }
+        if (needEmit) {
+            EmitJson(BuildStateJson());
+            EmitJson(U8ToW(json{{"type", "toast"}, {"level", "ok"}, {"text", WToU8(deskToast)}}.dump()));
+            NotifyStatus(deskToast);
+            return;
+        }
+    }
+
+    // Auto-restart Instant Replay cleanly when structural settings change (never interrupts active manual Recording!).
+    if (structuralChanged && m_sessionActive.load(std::memory_order_acquire)) {
+        if (m_replayWanted.load(std::memory_order_acquire) && !m_recordWanted.load(std::memory_order_acquire)) {
+            m_restartReplayPending.store(true, std::memory_order_release);
+            m_stopFlag.store(true, std::memory_order_release);
+            EmitJson(L"{\"type\":\"toast\",\"level\":\"ok\",\"text\":\"Applying settings — restarting Instant Replay...\"}");
+        } else {
+            EmitJson(L"{\"type\":\"toast\",\"level\":\"warn\",\"text\":\"Saved — stop Recording to apply encoder, audio track, or buffer changes\"}");
+        }
     }
     NotifyStatus(L"");
 }
@@ -811,6 +975,27 @@ void RecorderService::EnsureSessionRunningLocked() {
     m_sessionThread = std::thread(&RecorderService::SessionThreadMain, this);
 }
 
+SessionState RecorderService::ComputeStateLocked() const {
+    const bool rec = m_recordWanted.load(std::memory_order_acquire);
+    const bool rep = m_replayWanted.load(std::memory_order_acquire);
+    const bool armed = m_replayArmed.load(std::memory_order_acquire);
+    if (rec && rep) return SessionState::BothActive;
+    if (rec) return SessionState::Recording;
+    if (rep) return SessionState::ReplayActive;
+    if (armed) return SessionState::ReplayArmed;
+    return SessionState::Idle;
+}
+
+void RecorderService::RestartReplaySessionFromBg() {
+    std::lock_guard<std::mutex> lock(m_sessionMutex);
+    if (m_replayWanted.load(std::memory_order_acquire) || m_recordWanted.load(std::memory_order_acquire)) {
+        EnsureSessionRunningLocked();
+        m_state.store(ComputeStateLocked(), std::memory_order_release);
+        EmitJson(BuildStateJson());
+        NotifyStatus(L"Settings Applied");
+    }
+}
+
 bool RecorderService::ToggleRecord() {
     std::lock_guard<std::mutex> lock(m_sessionMutex);
     const bool newRec = !m_recordWanted.load(std::memory_order_acquire);
@@ -818,33 +1003,217 @@ bool RecorderService::ToggleRecord() {
     if (newRec) {
         EnsureSessionRunningLocked();
     } else if (!m_replayWanted.load(std::memory_order_acquire)) {
+        if (m_replayArmed.load(std::memory_order_acquire)) {
+            m_disarmToArmedPending.store(true, std::memory_order_release);
+        }
         m_stopFlag.store(true, std::memory_order_release);
     }
-    const bool r = m_replayWanted.load(std::memory_order_acquire);
-    m_state.store(newRec && r ? SessionState::BothActive : newRec ? SessionState::Recording : r ? SessionState::ReplayActive : SessionState::Idle, std::memory_order_release);
+    m_state.store(ComputeStateLocked(), std::memory_order_release);
     EmitJson(BuildStateJson());
     NotifyStatus();
     return true;
 }
 
 bool RecorderService::ToggleReplay() {
-    std::lock_guard<std::mutex> lock(m_sessionMutex);
-    const bool newRply = !m_replayWanted.load(std::memory_order_acquire);
-    m_replayWanted.store(newRply, std::memory_order_release);
-    if (newRply) {
-        EnsureSessionRunningLocked();
-    } else if (!m_recordWanted.load(std::memory_order_acquire)) {
-        m_stopFlag.store(true, std::memory_order_release);
+    std::wstring toast;
+    const AppSettings s = GetSettings();
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        const bool isOnOrArmed = m_replayWanted.load(std::memory_order_acquire) ||
+                                 m_replayArmed.load(std::memory_order_acquire);
+        if (isOnOrArmed) {
+            // Remember currently running game PID so autoStartReplayOnGame doesn't fight manual Stop.
+            const DWORD curTracked = m_trackedGamePid.load(std::memory_order_acquire);
+            if (curTracked != 0) {
+                m_userDisarmedGamePid.store(curTracked, std::memory_order_release);
+            } else {
+                const auto g = DetectActiveGame();
+                if (g.isGame) m_userDisarmedGamePid.store(g.pid, std::memory_order_release);
+            }
+            m_replayWanted.store(false, std::memory_order_release);
+            m_replayArmed.store(false, std::memory_order_release);
+            m_disarmToArmedPending.store(false, std::memory_order_release);
+            m_restartReplayPending.store(false, std::memory_order_release);
+            m_noGameSinceTick.store(0, std::memory_order_release);
+            if (!m_recordWanted.load(std::memory_order_acquire)) {
+                m_stopFlag.store(true, std::memory_order_release);
+            }
+            toast = L"Instant Replay stopped";
+        } else {
+            m_userDisarmedGamePid.store(0, std::memory_order_release);
+            m_disarmToArmedPending.store(false, std::memory_order_release);
+            m_noGameSinceTick.store(0, std::memory_order_release);
+            if (s.recordDesktop) {
+                m_replayArmed.store(false, std::memory_order_release);
+                m_replayWanted.store(true, std::memory_order_release);
+                EnsureSessionRunningLocked();
+            } else {
+                const auto g = DetectActiveGame();
+                if (g.isGame) {
+                    m_trackedGamePid.store(g.pid, std::memory_order_release);
+                    m_replayArmed.store(false, std::memory_order_release);
+                    m_replayWanted.store(true, std::memory_order_release);
+                    EnsureSessionRunningLocked();
+                    toast = L"Game detected (" + g.displayTitle + L") — Instant Replay ON";
+                } else {
+                    m_trackedGamePid.store(0, std::memory_order_release);
+                    m_replayWanted.store(false, std::memory_order_release);
+                    m_replayArmed.store(true, std::memory_order_release);
+                    toast = L"Replay armed (Game Only) — waiting for a game to launch";
+                }
+            }
+        }
+        m_state.store(ComputeStateLocked(), std::memory_order_release);
     }
-    const bool rec = m_recordWanted.load(std::memory_order_acquire);
-    m_state.store(rec && newRply ? SessionState::BothActive : rec ? SessionState::Recording : newRply ? SessionState::ReplayActive : SessionState::Idle, std::memory_order_release);
+    if (!toast.empty()) {
+        EmitJson(U8ToW(json{{"type", "toast"}, {"level", "ok"}, {"text", WToU8(toast)}}.dump()));
+    }
     EmitJson(BuildStateJson());
-    NotifyStatus();
+    NotifyStatus(toast);
     return true;
 }
 
+bool RecorderService::ToggleDesktopCapture() {
+    bool newDesk = false;
+    {
+        std::lock_guard<std::mutex> lock(m_settingsMutex);
+        m_settings.recordDesktop = !m_settings.recordDesktop;
+        newDesk = m_settings.recordDesktop;
+    }
+    SaveSettings();
+    EmitJson(L"{\"type\":\"settings\",\"data\":" + BuildSettingsJson() + L"}");
+
+    std::wstring toast = newDesk
+        ? L"Desktop capture ON — Instant Replay can record your desktop"
+        : L"Game Only mode — Replay waits for a game";
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        if (newDesk && m_replayArmed.load(std::memory_order_acquire)) {
+            m_replayArmed.store(false, std::memory_order_release);
+            m_replayWanted.store(true, std::memory_order_release);
+            m_noGameSinceTick.store(0, std::memory_order_release);
+            EnsureSessionRunningLocked();
+            toast = L"Desktop capture ON — Instant Replay active";
+        } else if (!newDesk && m_replayWanted.load(std::memory_order_acquire)) {
+            const DWORD tracked = m_trackedGamePid.load(std::memory_order_acquire);
+            const bool gameLive = (tracked != 0 && IsProcessAlive(tracked)) || DetectActiveGame().isGame;
+            if (!gameLive) {
+                m_replayWanted.store(false, std::memory_order_release);
+                m_replayArmed.store(true, std::memory_order_release);
+                m_trackedGamePid.store(0, std::memory_order_release);
+                m_noGameSinceTick.store(0, std::memory_order_release);
+                if (!m_recordWanted.load(std::memory_order_acquire)) {
+                    m_disarmToArmedPending.store(true, std::memory_order_release);
+                    m_stopFlag.store(true, std::memory_order_release);
+                }
+                toast = L"Game Only — Replay paused until a game launches";
+            }
+        }
+        m_state.store(ComputeStateLocked(), std::memory_order_release);
+    }
+    EmitJson(U8ToW(json{{"type", "toast"}, {"level", "ok"}, {"text", WToU8(toast)}}.dump()));
+    EmitJson(BuildStateJson());
+    NotifyStatus(toast);
+    return newDesk;
+}
+
+void RecorderService::OnGamePollTick() {
+    const AppSettings s = GetSettings();
+    DWORD tracked = m_trackedGamePid.load(std::memory_order_acquire);
+    if (tracked != 0 && !IsProcessAlive(tracked)) {
+        m_trackedGamePid.store(0, std::memory_order_release);
+        tracked = 0;
+    }
+
+    const DetectedGame g = DetectActiveGame();
+    if (g.isGame) {
+        m_noGameSinceTick.store(0, std::memory_order_release);
+        const DWORD disarmed = m_userDisarmedGamePid.load(std::memory_order_acquire);
+        if (disarmed != 0 && disarmed != g.pid) {
+            m_userDisarmedGamePid.store(0, std::memory_order_release);
+        }
+        bool startedNow = false;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionMutex);
+            if (m_replayWanted.load(std::memory_order_acquire)) {
+                m_trackedGamePid.store(g.pid, std::memory_order_release);
+            } else {
+                const bool armed = m_replayArmed.load(std::memory_order_acquire);
+                const bool allowAuto = s.autoStartReplayOnGame &&
+                    (g.pid != m_userDisarmedGamePid.load(std::memory_order_acquire));
+                if (armed || allowAuto) {
+                    m_trackedGamePid.store(g.pid, std::memory_order_release);
+                    m_replayArmed.store(false, std::memory_order_release);
+                    m_replayWanted.store(true, std::memory_order_release);
+                    m_disarmToArmedPending.store(false, std::memory_order_release);
+                    EnsureSessionRunningLocked();
+                    m_state.store(ComputeStateLocked(), std::memory_order_release);
+                    startedNow = true;
+                }
+            }
+        }
+        if (startedNow) {
+            const std::wstring msg = L"Game detected (" + g.displayTitle + L") — Instant Replay ON";
+            EmitJson(U8ToW(json{{"type", "toast"}, {"level", "ok"}, {"text", WToU8(msg)}}.dump()));
+            EmitJson(BuildStateJson());
+            NotifyStatus(msg);
+        }
+        return;
+    }
+
+    // No active game window currently visible
+    const DWORD disarmed = m_userDisarmedGamePid.load(std::memory_order_acquire);
+    if (disarmed != 0 && !IsProcessAlive(disarmed)) {
+        m_userDisarmedGamePid.store(0, std::memory_order_release);
+    }
+
+    // Keep Replay running while a tracked game process is still alive (e.g., Alt-Tab minimized).
+    if (tracked != 0) {
+        m_noGameSinceTick.store(0, std::memory_order_release);
+        return;
+    }
+
+    if (!s.recordDesktop && m_replayWanted.load(std::memory_order_acquire) &&
+        !m_restartReplayPending.load(std::memory_order_acquire)) {
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG since = m_noGameSinceTick.load(std::memory_order_acquire);
+        if (since == 0) {
+            m_noGameSinceTick.store(now, std::memory_order_release);
+            return;
+        }
+        if ((now - since) >= 3000ULL) {
+            bool paused = false;
+            {
+                std::lock_guard<std::mutex> lock(m_sessionMutex);
+                if (m_replayWanted.load(std::memory_order_acquire) && !m_restartReplayPending.load(std::memory_order_acquire)) {
+                    m_replayWanted.store(false, std::memory_order_release);
+                    m_replayArmed.store(true, std::memory_order_release);
+                    m_noGameSinceTick.store(0, std::memory_order_release);
+                    if (!m_recordWanted.load(std::memory_order_acquire)) {
+                        m_disarmToArmedPending.store(true, std::memory_order_release);
+                        m_stopFlag.store(true, std::memory_order_release);
+                    }
+                    m_state.store(ComputeStateLocked(), std::memory_order_release);
+                    paused = true;
+                }
+            }
+            if (paused) {
+                const std::wstring msg = L"Game closed — Replay paused (Game Only)";
+                EmitJson(U8ToW(json{{"type", "toast"}, {"level", "ok"}, {"text", WToU8(msg)}}.dump()));
+                EmitJson(BuildStateJson());
+                NotifyStatus(msg);
+            }
+        }
+    }
+}
+
 bool RecorderService::SaveReplayNow(double lastSeconds) {
-    if (!m_replayWanted.load(std::memory_order_acquire)) return false;
+    if (!m_replayWanted.load(std::memory_order_acquire)) {
+        if (m_replayArmed.load(std::memory_order_acquire)) {
+            EmitJson(L"{\"type\":\"toast\",\"level\":\"warn\",\"text\":\"Replay is armed (Game Only) — launch a game or enable Desktop capture\"}");
+        }
+        return false;
+    }
     const uint64_t nowMs = GetTickCount64();
     uint64_t prevMs = m_lastSaveTickMs.load(std::memory_order_acquire);
     if (prevMs != 0 && (nowMs - prevMs) < 1000ULL) {
@@ -905,6 +1274,11 @@ void RecorderService::StopSessionAsync() {
 void RecorderService::StopSessionBlocking() {
     m_recordWanted.store(false, std::memory_order_release);
     m_replayWanted.store(false, std::memory_order_release);
+    m_replayArmed.store(false, std::memory_order_release);
+    m_restartReplayPending.store(false, std::memory_order_release);
+    m_disarmToArmedPending.store(false, std::memory_order_release);
+    m_trackedGamePid.store(0, std::memory_order_release);
+    m_noGameSinceTick.store(0, std::memory_order_release);
     m_stopFlag.store(true, std::memory_order_release);
     std::thread toJoin;
     {
@@ -931,8 +1305,10 @@ void RecorderService::SessionThreadMain() {
     const AppSettings cfg = GetSettings();
 
     auto cleanupExit = [&](const std::wstring& errToast) {
+        const bool wantRestart = m_restartReplayPending.exchange(false, std::memory_order_acq_rel);
+        const bool wantArmed = m_disarmToArmedPending.exchange(false, std::memory_order_acq_rel);
         if (!errToast.empty()) {
-            PlayChime(ChimeType::Error, cfg.chimesEnabled);
+            PlayChime(ChimeType::Error, GetSettings().chimesEnabled);
             EmitJson(U8ToW(json{{"type", "toast"}, {"level", "error"}, {"text", WToU8(errToast)}}.dump()));
             NotifyStatus(errToast);
         }
@@ -942,9 +1318,6 @@ void RecorderService::SessionThreadMain() {
             m_liveMicTrackIdx = -1;
             m_liveEncoder = nullptr;
         }
-        m_recordWanted.store(false, std::memory_order_release);
-        m_replayWanted.store(false, std::memory_order_release);
-        m_state.store(SessionState::Idle, std::memory_order_release);
         m_sessionActive.store(false, std::memory_order_release);
         m_elapsedSec.store(0.0, std::memory_order_release);
         m_bufferRamMb.store(0.0, std::memory_order_release);
@@ -962,6 +1335,22 @@ void RecorderService::SessionThreadMain() {
             m_activeGameDisplay.clear();
             m_activeCaptureTarget.clear();
             m_lockedGameWindow = false;
+        }
+        if (wantRestart && errToast.empty()) {
+            if (mmCapTask) AvRevertMmThreadCharacteristics(mmCapTask);
+            winrt::uninit_apartment();
+            EnqueueBgTask([this]() { RestartReplaySessionFromBg(); });
+            return;
+        }
+        if (wantArmed && errToast.empty()) {
+            m_recordWanted.store(false, std::memory_order_release);
+            m_replayWanted.store(false, std::memory_order_release);
+            m_replayArmed.store(true, std::memory_order_release);
+            m_state.store(SessionState::ReplayArmed, std::memory_order_release);
+        } else {
+            m_recordWanted.store(false, std::memory_order_release);
+            m_replayWanted.store(false, std::memory_order_release);
+            m_state.store(ComputeStateLocked(), std::memory_order_release);
         }
         EmitJson(BuildStateJson());
         EmitJson(BuildClipsJson());
@@ -1259,20 +1648,7 @@ void RecorderService::SessionThreadMain() {
     }
 
     // Build WASAPI audio tracks (saved by .exe name & immutable device ID).
-    const AudioCodec aCodec = (cfg.audioCodec == L"flac") ? AudioCodec::Flac : AudioCodec::AacLc;
-    std::vector<AudioTrackSpec> specs;
-    if (cfg.audioMaster) specs.push_back({AudioTrackMode::MasterMix, L"MasterMix", 0, L"", L"", -1, cfg.audioBitrateKbps * 1000u, aCodec, {}});
-    if (cfg.audioSystem) specs.push_back({AudioTrackMode::SystemLoopback, L"SystemAudio", 0, L"", L"", -1, cfg.audioBitrateKbps * 1000u, aCodec, {}});
-    if (!cfg.includeExe.empty()) specs.push_back({AudioTrackMode::ProcessInclude, L"Game_" + cfg.includeExe, 0, cfg.includeExe, L"", -1, cfg.audioBitrateKbps * 1000u, aCodec, {}});
-    if (!cfg.excludeExe.empty()) specs.push_back({AudioTrackMode::ProcessExclude, L"Excl_" + cfg.excludeExe, 0, cfg.excludeExe, L"", -1, cfg.audioBitrateKbps * 1000u, aCodec, {}});
-    if (cfg.audioMic) {
-        TrackDspConfig md = cfg.micDsp;
-        md.muted = m_micMuted.load(std::memory_order_acquire);
-        specs.push_back({AudioTrackMode::Microphone, L"Microphone", 0, L"", cfg.audioMicId, cfg.audioMicIndex, cfg.audioBitrateKbps * 1000u, aCodec, md});
-    }
-    if (cfg.audioMaster && specs.size() == 1) {
-        specs.push_back({AudioTrackMode::SystemLoopback, L"SystemAudio", 0, L"", L"", -1, cfg.audioBitrateKbps * 1000u, aCodec, {}});
-    }
+    const std::vector<AudioTrackSpec> specs = BuildAudioTrackSpecs(cfg, m_micMuted.load(std::memory_order_acquire));
 
     LARGE_INTEGER qpcFreq{}, qpcStart{};
     QueryPerformanceFrequency(&qpcFreq);
@@ -1346,7 +1722,7 @@ void RecorderService::SessionThreadMain() {
             gt = m_activeGameTitle;
         }
         if (isReplay) return gt.empty() ? L"Replay" : (gt + L"_Replay");
-        return gt.empty() ? L"ZeroCap" : gt;
+        return gt.empty() ? L"MaxFrame" : gt;
     };
 
     if (m_recordWanted.load(std::memory_order_acquire)) {
@@ -1365,6 +1741,9 @@ void RecorderService::SessionThreadMain() {
     // and audio sample 0 share the exact same microsecond (eliminates 150-250ms startup A/V skew!).
     QueryPerformanceCounter(&qpcStart);
     if (!aCfgs.empty()) {
+        const bool initPttOpen = !cfg.micDsp.pushToTalk;
+        m_pttActive.store(initPttOpen, std::memory_order_release);
+        audio.SetPttActive(initPttOpen);
         audio.SetSessionStartQpc(qpcStart.QuadPart);
         audio.Start();
     }
@@ -1391,7 +1770,21 @@ void RecorderService::SessionThreadMain() {
     HWND failedLockHwnd = nullptr;
     std::wstring lastObservedTarget = cfg.captureTarget;
 
+    bool lastAppliedCursor = cfg.captureCursor;
+    bool lastAppliedReset = cfg.resetOnSave;
+    std::wstring lastHighlightMode = cfg.autoHighlightMode;
     while (!m_stopFlag.load(std::memory_order_acquire)) {
+        const bool liveCursor = m_cursorCaptureLive.load(std::memory_order_acquire);
+        if (liveCursor != lastAppliedCursor) {
+            lastAppliedCursor = liveCursor;
+            capDda.SetCursorCapture(liveCursor);
+            capWgc.SetCursorCapture(liveCursor);
+        }
+        const bool liveReset = m_resetOnSaveLive.load(std::memory_order_acquire);
+        if (liveReset != lastAppliedReset) {
+            lastAppliedReset = liveReset;
+            ring->SetResetOnSave(liveReset);
+        }
         // Handle simultaneous Record toggle while Replay is already running!
         const bool recWant = m_recordWanted.load(std::memory_order_acquire);
         if (recWant && !muxerOpen) {
@@ -1532,9 +1925,10 @@ void RecorderService::SessionThreadMain() {
             }
             const double tailSec = m_saveReplayLastSec.load(std::memory_order_acquire);
             const std::wstring outPath = MakeTimestampedPath(makeDynamicPrefix(true));
-            const bool chimesOn = cfg.chimesEnabled;
-            const bool resetAfter = cfg.resetOnSave;
-            const double maxGb = cfg.maxClipsGb;
+            const AppSettings saveSnap = GetSettings();
+            const bool chimesOn = saveSnap.chimesEnabled;
+            const bool resetAfter = m_resetOnSaveLive.load(std::memory_order_acquire);
+            const double maxGb = saveSnap.maxClipsGb;
             // Force a fresh IDR immediately if Clear-on-Save is enabled so the next clip starts cleanly!
             if (resetAfter && tailSec <= 0.0) {
                 encoder.RequestForceIdr();
@@ -1672,7 +2066,13 @@ void RecorderService::SessionThreadMain() {
         const ULONGLONG tick = GetTickCount64();
         if (tick - lastGamePollTick >= 3000) {
             lastGamePollTick = tick;
-            const std::wstring curTarget = GetSettings().captureTarget;
+            const AppSettings liveS = GetSettings();
+            if (liveS.autoHighlightMode != lastHighlightMode) {
+                lastHighlightMode = liveS.autoHighlightMode;
+                std::lock_guard<std::mutex> sl(sinkMutex);
+                highlightDetector.Configure(ParseHighlightSens(lastHighlightMode));
+            }
+            const std::wstring curTarget = liveS.captureTarget;
             if (curTarget != lastObservedTarget) {
                 lastObservedTarget = curTarget;
                 failedLockHwnd = nullptr;
@@ -1705,7 +2105,7 @@ void RecorderService::SessionThreadMain() {
                 NotifyStatus(L"");
             }
             // Fast O(1) foreground-only check when already running DDA or already window-locked (avoids EnumWindows!).
-            if (!lockedHwnd && (cfg.autoDetectGames || wantWgcWindowLock)) {
+            if (!lockedHwnd && (liveS.autoDetectGames || wantWgcWindowLock)) {
                 const DetectedGame g = explicitWindow ? FindWindowByExe(curTarget.substr(7)) : DetectForegroundGame();
                 if (g.isGame) {
                     lastGameSeenTick = tick;
@@ -1785,7 +2185,7 @@ void RecorderService::SessionThreadMain() {
             const float sysDb = sysTrackIdx >= 0 ? audio.TrackPeakDb(static_cast<uint32_t>(sysTrackIdx)) : -96.0f;
             m_micPeakDb.store(micDb, std::memory_order_release);
             m_sysPeakDb.store(sysDb, std::memory_order_release);
-            if (cfg.autoHighlightMode != L"off") {
+            if (m_autoHighlightLive.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> sl(sinkMutex);
                 highlightDetector.ObserveAudioPeaks(sysDb, micDb);
             }
@@ -1826,8 +2226,12 @@ void RecorderService::SessionThreadMain() {
     capWgc.Stop();
     capDda.Stop();
     vp.Shutdown();
-    if (cfg.maxClipsGb > 0.0) EnforceClipsStorageQuota(m_clipsDir, cfg.maxClipsGb);
-    PlayChime(ChimeType::Stop, cfg.chimesEnabled);
+    const AppSettings endSnap = GetSettings();
+    if (endSnap.maxClipsGb > 0.0) EnforceClipsStorageQuota(m_clipsDir, endSnap.maxClipsGb);
+    if (!m_restartReplayPending.load(std::memory_order_acquire) &&
+        !m_disarmToArmedPending.load(std::memory_order_acquire)) {
+        PlayChime(ChimeType::Stop, endSnap.chimesEnabled);
+    }
     cleanupExit(L"");
 }
 
@@ -1838,12 +2242,15 @@ std::wstring RecorderService::ActiveTargetShortName() const {
 
 std::wstring RecorderService::BuildStateJson() const {
     const SessionState st = State();
+    const AppSettings curSettings = GetSettings();
     const char* stStr = (st == SessionState::BothActive) ? "both"
                       : (st == SessionState::Recording) ? "recording"
-                      : (st == SessionState::ReplayActive) ? "replay" : "idle";
+                      : (st == SessionState::ReplayActive) ? "replay"
+                      : (st == SessionState::ReplayArmed) ? "armed" : "idle";
     json j;
     j["type"] = "state";
     j["state"] = stStr;
+    j["recordDesktop"] = curSettings.recordDesktop;
     j["elapsedSec"] = m_elapsedSec.load(std::memory_order_acquire);
     j["bufferRamMb"] = m_bufferRamMb.load(std::memory_order_acquire);
     j["bufferDiskMb"] = m_bufferDiskMb.load(std::memory_order_acquire);
@@ -1867,14 +2274,14 @@ std::wstring RecorderService::BuildStateJson() const {
     {
         std::lock_guard<std::mutex> l(m_metaMutex);
         j["activeEncoder"] = WToU8(m_activeEncoderSummary);
-        if (st != SessionState::Idle) {
+        if (st != SessionState::Idle && st != SessionState::ReplayArmed) {
             j["captureTargetLabel"] = WToU8(m_activeCaptureTarget);
             j["activeGame"] = WToU8(m_activeGameDisplay);
             j["windowLocked"] = m_lockedGameWindow;
         }
     }
-    if (st == SessionState::Idle) {
-        const std::wstring curTarget = GetSettings().captureTarget;
+    if (st == SessionState::Idle || st == SessionState::ReplayArmed) {
+        const std::wstring curTarget = curSettings.captureTarget;
         const DetectedGame g = (curTarget.rfind(L"window:", 0) == 0)
             ? FindWindowByExe(curTarget.substr(7))
             : DetectActiveGame();
@@ -1884,7 +2291,9 @@ std::wstring RecorderService::BuildStateJson() const {
             j["windowLocked"] = false;
         } else {
             j["activeGame"] = "";
-            j["captureTargetLabel"] = (curTarget == L"monitor") ? "Display Only" : "Auto-Lock Game (Waiting)";
+            j["captureTargetLabel"] = (st == SessionState::ReplayArmed)
+                ? "Game Only • Waiting for Game"
+                : (curTarget == L"monitor") ? "Display Only" : "Auto-Lock Game (Waiting)";
             j["windowLocked"] = false;
         }
     }
@@ -1942,9 +2351,11 @@ std::wstring RecorderService::BuildSettingsJson() const {
     j["chimesEnabled"] = s.chimesEnabled;
     j["hudEnabled"] = s.hudEnabled;
     j["autoDetectGames"] = s.autoDetectGames;
+    j["recordDesktop"] = s.recordDesktop;
     j["autoStartReplayOnGame"] = s.autoStartReplayOnGame;
     j["startWithWindows"] = s.startWithWindows;
     j["autoStartReplayOnLaunch"] = s.autoStartReplayOnLaunch;
+    j["pttKey"] = WToU8(s.pttKey);
     j["maxClipsGb"] = s.maxClipsGb;
     j["customClipsDir"] = WToU8(s.customClipsDir);
     j["audioMaster"] = s.audioMaster;
@@ -2495,6 +2906,8 @@ void RecorderService::HandleUiCommand(const std::wstring& jsonW) {
         ToggleRecord();
     } else if (cmd == "toggleReplay") {
         ToggleReplay();
+    } else if (cmd == "toggleDesktopCapture") {
+        ToggleDesktopCapture();
     } else if (cmd == "saveReplay") {
         SaveReplayNow(j.value("lastSec", 0.0));
     } else if (cmd == "saveDiscordProxy") {

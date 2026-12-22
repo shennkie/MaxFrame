@@ -94,9 +94,15 @@ bool HotkeyManager::Matches(const HotkeyBinding& b, uint32_t vk, bool ctrl, bool
 
 void HotkeyManager::ProcessKeyEvent(uint32_t vk, bool isDown, bool ctrl, bool alt, bool shift) {
     if (vk == 0 || vk == 0xFF) return;
-    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
-        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
-        vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
+    // Allow left/right modifier keys specifically when bound as Push-to-Talk.
+    const bool isModKey = (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                           vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                           vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT);
+    if (isModKey) {
+        if (m_config.pushToTalk.enabled && m_config.pushToTalk.vk == vk && m_onPtt) {
+            if (isDown && !m_pttDown) { m_pttDown = true; m_onPtt(true); }
+            else if (!isDown && m_pttDown) { m_pttDown = false; m_onPtt(false); }
+        }
         return;
     }
 
@@ -163,8 +169,14 @@ void HotkeyManager::HandleRawInput(HRAWINPUT hRaw) {
 
     if (ri->header.dwType == RIM_TYPEKEYBOARD) {
         const auto& kb = ri->data.keyboard;
-        const uint32_t vk = kb.VKey;
+        uint32_t vk = kb.VKey;
         if (vk == 0xFF) return;
+        if (vk == VK_MENU) vk = (kb.Flags & RI_KEY_E0) ? VK_RMENU : VK_LMENU;
+        else if (vk == VK_CONTROL) vk = (kb.Flags & RI_KEY_E0) ? VK_RCONTROL : VK_LCONTROL;
+        else if (vk == VK_SHIFT) {
+            const UINT mapped = MapVirtualKeyW(kb.MakeCode, MAPVK_VSC_TO_VK_EX);
+            if (mapped == VK_LSHIFT || mapped == VK_RSHIFT) vk = mapped;
+        }
         const bool isDown = (kb.Flags & RI_KEY_BREAK) == 0;
         ProcessKeyEvent(vk, isDown, ctrl, alt, shift);
     } else if (ri->header.dwType == RIM_TYPEMOUSE) {

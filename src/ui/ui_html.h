@@ -4,7 +4,7 @@
 
 namespace zerocap {
 
-// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.0 WebView2 shell.
+// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.1 WebView2 shell.
 // - Zero external CDNs, zero telemetry, zero innerHTML with untrusted data (100% DOM textContent)
 // - Streamlined Studio layout: big video player on the left, calm Clips rail on the right,
 //   unified playback bar + direct one-click Slow-Mo strip, pop-out Trim & Discord/Share drawers
@@ -60,6 +60,7 @@ inline std::wstring GetZeroCapUiHtml() {
   }
   .pill.rec { color: #fecaca; border-color: var(--red); background: var(--red-soft); }
   .pill.rep { color: #d9f99d; border-color: var(--nv); background: var(--nv-soft); }
+  .pill.armed { color: #fde68a; border-color: var(--amber); background: var(--amber-soft); }
 
   .rel { position: relative; }
   .tel-pill {
@@ -77,6 +78,7 @@ inline std::wstring GetZeroCapUiHtml() {
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
   .dot.on { background: var(--nv-bright); box-shadow: 0 0 6px var(--nv-bright); }
   .dot.rec { background: var(--red); box-shadow: 0 0 6px var(--red); }
+  .dot.armed { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
 
   .h-center { display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; }
   .cap-btn {
@@ -88,6 +90,10 @@ inline std::wstring GetZeroCapUiHtml() {
   .cap-btn:disabled { opacity: .4; cursor: default; }
   .cap-btn.rep-on { border-color: var(--nv); background: var(--nv-soft); }
   .cap-btn.rep-on .dot { background: var(--nv-bright); box-shadow: 0 0 6px var(--nv-bright); }
+  .cap-btn.rep-armed { border-color: var(--amber); background: var(--amber-soft); color: #fde68a; }
+  .cap-btn.rep-armed .dot { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+  .cap-btn.desk-on { border-color: var(--cyan); background: var(--cyan-soft); color: #bae6fd; }
+  .cap-btn.desk-on .dot { background: var(--cyan); box-shadow: 0 0 6px var(--cyan); }
   .cap-btn.rec-on { border-color: var(--red); background: var(--red-soft); }
   .cap-btn.rec-on .dot { background: var(--red); box-shadow: 0 0 6px var(--red); }
   .cap-btn.save-ready { border-color: var(--cyan); background: var(--cyan-soft); color: #e0f2fe; }
@@ -445,6 +451,9 @@ inline std::wstring GetZeroCapUiHtml() {
       <span class="dot"></span><span id="lblRep">Instant Replay</span>
       <span id="keyRep" class="cap-sub">Alt+Shift+F10</span>
     </button>
+    <button id="btnDesktopCap" type="button" class="cap-btn" onclick="send({cmd:'toggleDesktopCapture'})" title="Game Only (default): Replay waits until a game launches. Desktop ON: Instant Replay can also record your desktop.">
+      <span class="dot"></span><span id="lblDesktopCap">Game Only</span>
+    </button>
 
     <div class="rel split-grp">
       <button id="btnSave" class="cap-btn" onclick="send({cmd:'saveReplay'})" disabled>
@@ -685,6 +694,7 @@ inline std::wstring GetZeroCapUiHtml() {
                   </select>
                 </div>
                 <div class="row"><label>Capture Mouse Cursor</label><input id="captureCursor" type="checkbox" checked onchange="save()"></div>
+                <div class="row"><label>Record Desktop (When No Game)</label><input id="recordDesktop" type="checkbox" onchange="save()"></div>
               </div>
             </div>
           </div>
@@ -887,11 +897,23 @@ inline std::wstring GetZeroCapUiHtml() {
               <div class="row"><label>Gate Threshold (dB)</label><input id="dspGateDb" type="number" min="-80" max="-10" step="1" value="-42" onchange="save()"></div>
               <div class="row"><label>3:1 Voice Compressor</label><input id="dspComp" type="checkbox" checked onchange="save()"></div>
               <div class="row"><label>Push-to-Talk Mode</label><input id="dspPtt" type="checkbox" onchange="save()"></div>
+              <div class="row"><label>Push-to-Talk Key</label>
+                <select id="pttKey" onchange="save()">
+                  <option value="V">V</option>
+                  <option value="CAPS">Caps Lock</option>
+                  <option value="LALT">Left Alt</option>
+                  <option value="TILDE">~ (Tilde)</option>
+                  <option value="MOUSE4">Mouse 4</option>
+                  <option value="MOUSE5">Mouse 5</option>
+                </select>
+              </div>
               <div class="stat">All tracks capture at 48 kHz with QPC PI clock-drift lock (&lt; 2 ms drift over 2 hours) and save by executable name &amp; device ID.</div>
             </div>
           </div>
         </div>
+)HTML";
 
+    static constexpr const wchar_t* kBody5b = LR"HTML(
         <div id="sp-storage" class="set-panel">
           <div class="card">
             <h2>Behavior &amp; Storage</h2>
@@ -980,6 +1002,8 @@ let pendingDeleteTimer = null;
 let renamingClip = '';
 let pendingSelectAfterRename = '';
 let clipsLoaded = false;
+let probeLoaded = false;
+let procsLoaded = false;
 let savedMicId = '';
 let savedIncludeExe = '';
 let savedExcludeExe = '';
@@ -1077,15 +1101,20 @@ function el(tag, cls, txt) {
 }
 
 function save() {
-  savedMicId = audioMicId.value;
-  savedIncludeExe = includeExe.value;
-  savedExcludeExe = excludeExe.value;
+  if (probeLoaded) {
+    savedMicId = audioMicId.value;
+    savedMonitorIndex = Number(monitorIndex.value || 0);
+  }
+  if (procsLoaded) {
+    savedIncludeExe = includeExe.value;
+    savedExcludeExe = excludeExe.value;
+  }
   currentFps = Number(fps.value) || 60;
   send({
     cmd: 'saveSettings',
     captureMode: captureMode.value,
     captureTarget: savedCaptureTarget,
-    monitorIndex: Number(monitorIndex.value || 0),
+    monitorIndex: probeLoaded ? Number(monitorIndex.value || 0) : savedMonitorIndex,
     outputHeight: Number(outputHeight.value || 0),
     captureCursor: captureCursor.checked,
     codec: codec.value,
@@ -1120,6 +1149,7 @@ function save() {
     chimesEnabled: chimesEnabled.checked,
     hudEnabled: hudEnabled.checked,
     autoDetectGames: autoDetectGames.checked,
+    recordDesktop: recordDesktop.checked,
     autoStartReplayOnGame: autoStartReplayOnGame.checked,
     startWithWindows: startWithWindows.checked,
     autoStartReplayOnLaunch: autoStartReplayOnLaunch.checked,
@@ -1127,11 +1157,12 @@ function save() {
     audioMaster: audioMaster.checked,
     audioSystem: audioSystem.checked,
     audioMic: audioMic.checked,
-    audioMicId: audioMicId.value,
+    audioMicId: probeLoaded ? audioMicId.value : savedMicId,
     audioBitrateKbps: Number(audioBitrateKbps.value || 192),
     audioCodec: audioCodec.value,
-    includeExe: includeExe.value,
-    excludeExe: excludeExe.value,
+    includeExe: procsLoaded ? includeExe.value : savedIncludeExe,
+    excludeExe: procsLoaded ? excludeExe.value : savedExcludeExe,
+    pttKey: pttKey.value || 'V',
     micDsp: {
       gainDb: Number(dspGainDb.value || 0),
       monoDownmix: dspMono.checked,
@@ -1852,10 +1883,17 @@ function applyState(m) {
   const st = m.state || 'idle';
   const isRec = (st === 'recording' || st === 'both');
   const isRep = (st === 'replay' || st === 'both');
+  const isArmed = (st === 'armed');
+  const isDesk = Boolean(m.recordDesktop);
   btnRec.classList.toggle('rec-on', isRec);
   setTxt(lblRec, isRec ? 'Stop Record' : 'Record');
   btnRep.classList.toggle('rep-on', isRep);
-  setTxt(lblRep, isRep ? 'Replay ON' : 'Instant Replay');
+  btnRep.classList.toggle('rep-armed', isArmed);
+  setTxt(lblRep, isRep ? 'Replay ON' : isArmed ? 'Replay Armed' : 'Instant Replay');
+  if (btnDesktopCap) {
+    btnDesktopCap.classList.toggle('desk-on', isDesk);
+    setTxt(lblDesktopCap, isDesk ? 'Desktop: ON' : 'Game Only');
+  }
   btnSave.disabled = !isRep;
   btnSave30.disabled = !isRep;
   btnSave.classList.toggle('save-ready', isRep);
@@ -1863,10 +1901,10 @@ function applyState(m) {
   btnBookmark.disabled = !(isRec || isRep);
   const hasProxy = Boolean(m.discordProxyActive);
   btnProxyDiscord.disabled = !hasProxy;
-  setTxt(statusPill, (isRec && isRep) ? 'Rec + Replay' : isRec ? 'Recording' : isRep ? 'Replay ON' : 'Idle');
-  const pillCls = 'pill' + (isRec ? ' rec' : isRep ? ' rep' : '');
+  setTxt(statusPill, (isRec && isRep) ? 'Rec + Replay' : isRec ? 'Recording' : isRep ? 'Replay ON' : isArmed ? 'Armed' : 'Idle');
+  const pillCls = 'pill' + (isRec ? ' rec' : isRep ? ' rep' : isArmed ? ' armed' : '');
   if (statusPill.className !== pillCls) statusPill.className = pillCls;
-  telDot.className = 'dot' + (isRec ? ' rec' : isRep ? ' on' : '');
+  telDot.className = 'dot' + (isRec ? ' rec' : isRep ? ' on' : isArmed ? ' armed' : '');
   setTxt(telFps, (m.liveFps || 0).toFixed(1));
   if (m.bufferStorageMode === 'disk') {
     setTxt(telRam, 'SSD ' + (m.bufferDiskMb || 0).toFixed(1) + ' MB');
@@ -1878,12 +1916,12 @@ function applyState(m) {
   currentReplayWinSec = Number(m.replayWindowSec || replayWindowSec.value || 1200);
   const timerStr = fmtMmSs(m.bufferSec || 0) + ' / ' + fmtMmSs(currentReplayWinSec);
   setTxt(telBufSec, timerStr);
-  setTxt(keyRep, isRep ? fmtMmSs(m.bufferSec || 0) : 'Alt+Shift+F10');
+  setTxt(keyRep, isRep ? fmtMmSs(m.bufferSec || 0) : isArmed ? 'Waiting' : 'Alt+Shift+F10');
   setTxt(telDrop, String(m.droppedFrames || 0));
   if (m.captureTargetLabel) setTxt(telTarget, m.captureTargetLabel);
   telTarget.classList.toggle('locked', Boolean(m.windowLocked || (m.activeGame && m.activeGame.length > 0)));
   if (m.activeEncoder) setTxt(telEnc, m.activeEncoder);
-  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.0'));
+  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.1'));
   setTxt(btnMicMute, m.micMuted ? 'Unmute Mic (Alt+M)' : 'Mute Mic (Alt+M)');
   if (activeTab === 'settings' && activeSetCat === 'audio') {
     setDbBar(vuMic, dbMic, m.micPeakDb);
@@ -1935,9 +1973,15 @@ function applySettings(s) {
   chimesEnabled.checked = s.chimesEnabled !== false;
   hudEnabled.checked = !!s.hudEnabled;
   autoDetectGames.checked = s.autoDetectGames !== false;
-  autoStartReplayOnGame.checked = !!s.autoStartReplayOnGame;
+  recordDesktop.checked = !!s.recordDesktop;
+  autoStartReplayOnGame.checked = s.autoStartReplayOnGame !== false;
   startWithWindows.checked = !!s.startWithWindows;
   autoStartReplayOnLaunch.checked = !!s.autoStartReplayOnLaunch;
+  pttKey.value = s.pttKey || 'V';
+  if (btnDesktopCap) {
+    btnDesktopCap.classList.toggle('desk-on', !!s.recordDesktop);
+    setTxt(lblDesktopCap, s.recordDesktop ? 'Desktop: ON' : 'Game Only');
+  }
   maxClipsGb.value = s.maxClipsGb || 0;
   clipsDirText.textContent = s.clipsDir || '';
   audioMaster.checked = s.audioMaster !== false;
@@ -2011,6 +2055,7 @@ function applyProbe(p) {
     audioMicId.appendChild(o);
   }
   audioMicId.value = savedMicId;
+  probeLoaded = true;
   updateRamEstimate();
 }
 
@@ -2077,6 +2122,7 @@ function applyProcesses(items) {
   };
   populate(includeExe, savedIncludeExe);
   populate(excludeExe, savedExcludeExe);
+  procsLoaded = true;
 }
 )HTML";
 
@@ -2354,8 +2400,13 @@ async function runSmokeQa(clipLarge, clipRename) {
     const fpsVals = Array.from(fps.options).map(o => o.value);
     const allFpsOk = ['30', '59.94', '60', '120', '144', '240'].every(v => fpsVals.includes(v));
     const guardBlockOk = !evaluateUiDiscordFeasibility(740, 9.95).canFit && evaluateUiDiscordFeasibility(30, 9.95).canFit;
+    const desktopToggleOk = Boolean(btnDesktopCap && recordDesktop && recordDesktop.checked === false);
+    const pttVals = pttKey ? Array.from(pttKey.options).map(o => o.value) : [];
+    const settingsAuditOk = Boolean(audioMic && audioMic.checked === false && ['V', 'CAPS', 'LALT', 'TILDE', 'MOUSE4', 'MOUSE5'].every(v => pttVals.includes(v)));
     await sleep(100);
-    checks.targetUiOk = Boolean(hasTargetUi && switchedMon && switchedAuto && hasBufToggle && diskToggleOk && ramToggleOk && allFpsOk && guardBlockOk);
+    checks.desktopToggleOk = desktopToggleOk;
+    checks.settingsAuditOk = settingsAuditOk;
+    checks.targetUiOk = Boolean(hasTargetUi && switchedMon && switchedAuto && hasBufToggle && diskToggleOk && ramToggleOk && allFpsOk && guardBlockOk && desktopToggleOk && settingsAuditOk);
     checks.allFpsOk = allFpsOk;
     checks.discordGuardOk = guardBlockOk;
   } catch (e) {
@@ -2371,7 +2422,7 @@ send({ cmd: 'ping' });
 </html>
 )HTML";
 
-    return std::wstring(kCss1) + kCss2 + kCss3 + kCss4 + kBody1 + kBody2 + kBody2b + kBody3 + kBody4 + kBody5 + kScript1 + kScript1b + kScript2 + kScript2_play + kScript2a + kScript2b + kScript2b2 + kScript2c + kScript2d + kScript2e + kScript2f;
+    return std::wstring(kCss1) + kCss2 + kCss3 + kCss4 + kBody1 + kBody2 + kBody2b + kBody3 + kBody4 + kBody5 + kBody5b + kScript1 + kScript1b + kScript2 + kScript2_play + kScript2a + kScript2b + kScript2b2 + kScript2c + kScript2d + kScript2e + kScript2f;
 }
 
 } // namespace zerocap
