@@ -1,0 +1,26 @@
+# Build & Packaging Outputs
+build/
+dist/
+out/
+
+# External SDKs fetched automatically by CI (.github/workflows/release.yml)
+third_party/webview2/
+third_party/dav1d/
+
+# Temporary prototypes, user recordings, logs & editor files
+zerocap_layout_test.html
+*.mp4
+*.wav
+*.zcseg
+*.part
+*.tmp
+*.log
+*.pdb
+*.ilk
+*.obj
+*.user
+*.suo
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini

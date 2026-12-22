@@ -1,0 +1,354 @@
+================================================================================
+MAXFRAME v0.7.0 — COMPLETE AI REBUILD SPECIFICATION PROMPT
+================================================================================
+Copy and paste everything below the line into an AI coding assistant to build
+an exact architectural, functional, and performance replica of MaxFrame v0.7.0.
+--------------------------------------------------------------------------------
+
+Build **MaxFrame v0.7.0**, a native Windows 10 (2004+) / Windows 11 x64 pure
+NVIDIA Hardware Instant Replay, Game Recorder, and Clip Studio application
+written in C++20, HLSL Compute Shaders, and a secure-origin embedded Edge
+WebView2 Studio SPA with a real-time Chromium `AudioWorklet` slow-motion SFX
+studio engine.
+
+================================================================================
+1. NON-NEGOTIABLE DESIGN PRINCIPLES & BUDGETS
+================================================================================
+- **NVIDIA GeForce Hardware Exclusive**: Gate strictly to NVIDIA adapters
+  (`DXGI_ADAPTER_DESC1::VendorId == 0x10DE`, RTX 20 / 30 / 40 / 50 series).
+- **Zero In-Game Latency & Zero Anti-Cheat Risk**:
+  - ZERO DLL injection, ZERO graphics API hooking, ZERO kernel drivers (100%
+    safe for Easy Anti-Cheat, Riot Vanguard, BattlEye, FACEIT).
+  - Pure Fixed-Function NVENC ASIC defaults (`P4`, `HQ`, 1-Pass
+    `NV_ENC_TWO_PASS_DISABLED`, `B-Frames = 0`, `Lookahead = 0`,
+    `SpatialAQ = false`, `TemporalAQ = false`, `TemporalFilter = false`,
+    `SplitFrame = false` -> explicitly `NV_ENC_SPLIT_DISABLE_MODE`) so encoding
+    causes 0% CUDA/3D shader contention.
+  - Set WDDM GPU thread priority to `0` (`IDXGIDevice::SetGPUThreadPriority(0)`
+    — never `-7`, which starves capture under 99%-GPU games and triggers TDRs),
+    register the capture session thread with MMCSS `"Capture"`, and place all
+    background I/O/muxer/worker threads on Windows 11 Hybrid-Core **EcoQoS**
+    (`SetThreadInformation(ThreadPowerThrottling)` -> E-cores!).
+  - Screen Overlay HUD **disabled by default** (avoids `WS_EX_TOPMOST` layered
+    DWM desktop-composition interference that breaks Hardware Independent Flip;
+    DPI-scaled via `GetDpiForWindow` when enabled).
+  - Raw Input mouse capture **disabled unless a mouse button is bound** (avoids
+    waking the app on 1000 Hz–8000 Hz gaming mouse reports).
+  - WebView2 UI created **on demand** and suspended via `TrySuspend()` whenever
+    minimized to the system tray (cold idle tray working set ~17–20 MB RAM).
+- **Zero External Runtime Dependencies & Small Portable Footprint**:
+  - ZERO FFmpeg binaries or external DLLs.
+  - Runtime-load `nvEncodeAPI64.dll` and `nvcuvid.dll` via `LoadLibraryW` (no
+    CUDA Toolkit install required at runtime; `FreeLibrary` cleanly on partial
+    load failure).
+  - Bundle VideoLAN `libdav1d.a` (v1.5.1, AVX2/AVX-512) statically ONLY as an
+    automatic AV1 decode fallback on RTX 20-series GPUs lacking hardware AV1 NVDEC.
+  - Bundle `WebView2LoaderStatic.lib` statically and `nlohmann/json.hpp` header-only.
+  - Complete portable ZIP (`MaxFrame.exe`, `tools\maxframe_cli.exe`, `portable.flag`,
+    `README.txt`, `BUILD_REPLICA_PROMPT.txt`) MUST stay under **10 MB**.
+- **Zero Telemetry / Zero Accounts**: 100% local offline operation. Optional
+  GitHub Releases update check is manual-only with SHA-256 verification.
+- **Portable Mode**: If `portable.flag` exists next to `MaxFrame.exe`, store
+  settings in `.\Data\settings.json`, clips in `.\Clips`, and optional SSD
+  replay segments in `.\Data\ReplayCache` (auto-deleted on stop/exit).
+- **Branding, Icons & Streamlined Studio UX**:
+  - Embed a custom multi-resolution (`16, 24, 32, 48, 64, 128, 256 px` PNG-in-ICO)
+    `src/ui/maxframe.ico` (obsidian matte-carbon squircle, mitered neon-lime
+    viewfinder brackets, twin-blade cyber `M` with electric-cyan chevron) into
+    `zerocap.rc` (`101 ICON`), load both `ICON_BIG` and `ICON_SMALL` in
+    `WebViewHost` for desktop, taskbar, Alt+Tab, and window titlebar mini-icon,
+    render matching GDI+ system tray icons (Idle / Cyan Replay / Red Record),
+    and render a matching inline SVG logo in the Studio header.
+  - Streamlined Studio UX preserving 100% of settings & controls: single-bar
+    header (MaxFrame logo + clickable live telemetry/target popover + 3 clean
+    capture actions: `Instant Replay`, split `Save Clip (F10)` menu with
+    `Save 30s / Instant Discord / Bookmark`, and `Record` + `Studio` / `Settings`
+    nav), big video player on the left, calm `Your Clips` rail on the right,
+    unified playback bar + direct one-click Slow-Mo strip (`0.1x–2x` + `SFX Focus`
+    + `Tune` popover), contextual `Trim` and `Discord / Share` drawers, and
+    categorized Settings with Simple essentials + collapsible `Advanced NVENC Pro`
+    containing all 19 expert controls and all 6 frame-rate options (`30..240`).
+  - Upfront Discord / Social Export Feasibility Guard (`EvaluateDiscordExportFeasibility`):
+    validates duration against target size (`8/10/25/50/100 MB`) BEFORE encoding
+    both in the live UI banner (disabling Export + offering one-click `Auto-Select
+    45s Here`) and inside C++ `ExportForDiscord()`, reporting `Pass X/3` progress
+    and stopping retry loops cleanly if no lower bitrate headroom remains.
+
+================================================================================
+2. BUILD SYSTEM & EXACT PROJECT LAYOUT
+================================================================================
+Use CMake 3.24+ with MSVC 2022 (`/std:c++20 /W4 /permissive- /EHsc /utf-8 /bigobj`,
+Release `/O2 /Os /GL` and linker `/LTCG /OPT:REF /OPT:ICF`, `/MD` runtime so
+`libdav1d.a` links cleanly). Define `UNICODE`, `_UNICODE`, `WIN32_LEAN_AND_MEAN`,
+`NOMINMAX`, `_WIN32_WINNT=0x0A00`, `NTDDI_VERSION=0x0A00000C`, `ZEROCAP_VERSION_WIDE`.
+
+Link OS libs: `d3d11.lib`, `dxgi.lib`, `dxguid.lib`, `d3dcompiler.lib`, `mfplat.lib`,
+`mf.lib`, `mfreadwrite.lib`, `mfuuid.lib`, `windowsapp.lib`, `dwmapi.lib`, `ole32.lib`,
+`user32.lib`, `mmdevapi.lib`, `winmm.lib`, `avrt.lib`, `winhttp.lib`, `bcrypt.lib`,
+`wintrust.lib`, `crypt32.lib`, `shell32.lib`, `shlwapi.lib`.
+
+Produce 3 CMake targets:
+1. `zerocap_core` (STATIC library)
+2. `zerocap_cli` (Console executable -> `maxframe_cli.exe` — scripting, benchmarks, automated QA suites)
+3. `ZeroCap` (WIN32 subsystem GUI executable -> `MaxFrame.exe` — Tray + on-demand Edge WebView2 Studio)
+
+Organize files strictly as:
+- `src/core/dxgi_adapter.h/.cpp` — DXGI 1.6 NVIDIA GPU/monitor enumeration,
+  `QueryDisplayConfig` 3x retry on `ERROR_INSUFFICIENT_BUFFER`, HDR10 display
+  metadata (`DXGI_OUTPUT_DESC1`), D3D11 device creation, WDDM GPU priority helper.
+- `src/core/capture_dda.h/.cpp` — Zero-latency DXGI Desktop Duplication
+  (`IDXGIOutputDuplication`) with 4-slot ring, `0.45x` anti-aliasing pacing,
+  `ID3D11Multithread` protection, portrait-rotation WGC fallback, and accurate
+  cursor compositing (no double-HotSpot offset, fixed `MASKED_COLOR`, ghost
+  cursor clear on hide).
+- `src/core/capture_wgc.h/.cpp` — Windows.Graphics.Capture (`WGC`) monitor &
+  HWND capture with `IsBorderRequired(false)`, Win11 `MinUpdateInterval`, clean
+  exception rollback, and pool-size resize tracking.
+- `src/core/video_processor.h/.cpp` — Single-pass HLSL Compute Shader YUV/HDR
+  pipeline, process-wide cached HLSL bytecode (`D3DCOMPILE_OPTIMIZATION_LEVEL3`),
+  `HdrInputSpace::SdrBt709P010` for 10-bit SDR P010 clips, crop-aware 4x4
+  Lanczos2 scaler, tone mapping, cached D3D11 views + `ClearInputViewCaches()`,
+  CTA-861.3 live GPU HDR10 MaxCLL/MaxFALL reduction, 64-slot surface pool, and
+  `ID3D11Multithread` lock.
+- `src/core/nvenc_encoder.h/.cpp` — Dynamic NVENC 13.1 encoder (AV1/HEVC/H.264),
+  Blackwell UHQ/TF/ROI (with 4x AV1 QP-delta scaling)/10-bit SDR/Split-Frame
+  (`NV_ENC_SPLIT_DISABLE_MODE` when off), async output thread, TF pool margin.
+- `src/core/nvdec_decoder.h/.cpp` — Dynamic `nvcuvid.dll` hardware video decoder
+  (`ulMaxDisplayDelay = 4` for 3–4 B-frame streams, clean `davStageTex.Reset()`
+  on resolution change) with automatic `dav1d` software AV1 fallback.
+- `src/core/muxer_fmp4.h/.cpp` — Crash-safe OBS-class Hybrid fMP4/flat-moov
+  muxer (EcoQoS writer thread, crash-safe patch order writing flat `moov` and
+  patching `moof`s before patching initial `moov`), 1-frame PTS/DTS lookbehind,
+  exact `elst` & `tkhd` durations (with mid-stream Replay pre-roll protection),
+  bounded async writer, Nero `udta`/`chpl` chapter markers (relative to
+  `m_videoBasePts100ns`), HDR10 `colr`/`mdcv`/`clli` boxes (`minLum >= 0.0001`).
+- `src/core/audio_wasapi.h/.cpp` — Multi-track WASAPI capture (up to 6 discrete
+  48 kHz tracks: MasterMix with `m_mixSkipFrames` alignment & stereo-linked
+  limiter, SystemLoopback, Per-App Include/Exclude Process Loopback with root-PID
+  sorting for multi-process Electron apps like `Discord.exe` + Float32-first
+  capture, locked-ID Mic with `eConsole`/`eCommunications` role parity, hot-swap
+  `IMMNotificationClient`, raised-cosine 3 ms silence-pad ramps, 1 silent AAC
+  priming flush frame on drain, MF AAC-LC + FLAC).
+- `src/core/audio_resampler.h/.cpp` — QPC hardware-timestamped PI Clock-Drift
+  Controller (smoothly widens to ±5000 ppm above 30 ms drift, 55 ms silence gap
+  threshold, 120 ms ahead-drop threshold, AA biquad reset on rate change) +
+  ITU-R BS.775 clip-free 5.1/7.1 downmix + fractional cubic resampler (`<2 ms`
+  drift over 2 hours).
+- `src/core/audio_dsp.h/.cpp` — Real-time Mic DSP Studio (gain, smooth 250 ms
+  RMS auto-solo mono XLR downmix, 80 Hz HPF, 256-pt STFT Spectral FFT denoiser
+  with clean startup/toggle flush & speech-preserving noise floor, smoothed
+  sidechain Noise Gate, 150 ms-release 3:1 Voice Compressor, click-free 6 ms
+  Mute/PTT ramp, atomic peak-hold `ConsumePeakDb()`) + stereo-linked 100 ms
+  `MasterMixLimiter::ProcessStereo`.
+- `src/core/flac_encoder.h` — Pure C++20 header-only RFC 9639 bit-perfect 16-bit
+  stereo 48 kHz FLAC encoder (fixed LPC + Rice coding + CRC-8/CRC-16).
+- `src/core/ring_buffer.h/.cpp` — Dual-mode Instant Replay ring buffer:
+  Zero-Wear RAM Ring (default) + Coalesced Low-I/O EcoQoS SSD Disk Cache
+  (optional), underflow-safe byte accounting, stale segment eviction on disk
+  backpressure, B-frame `maxPts` tracking, 1-packet AAC pre-roll preservation,
+  VRR-accurate duration calculation.
+- `src/core/watchdog.h/.cpp` — Device-lost/TDR detector & pipeline recovery
+  (owning `ComPtr<ID3D11Device>`, 5-recovery budget w/ 60s healthy uptime reset,
+  EcoQoS monitor thread) + async non-blocking `PlayChime` + Smart Auto-Highlight.
+- `src/clip_manager/trimmer.h/.cpp` — Pure C++20 MP4/fMP4 video demuxer
+  (`FILE_SHARE_WRITE`, 128 MiB meta cap, multi-entry `elst`, exact sync flag
+  `(sflags & 0x00010000u) == 0`, AV1 `OBU_TEMPORAL_DELIMITER` stripping),
+  lossless keyframe trimmer, and GPU Smart-Cut trimmer (10-bit SDR P010 aware +
+  Single-GOP audio fragment flush without underflow).
+- `src/clip_manager/discord_export.h/.cpp` — One-click GPU Discord/Social
+  exporter (10-bit SDR `SdrBt709P010` color preservation, sample-accurate
+  trimmed audio start/end, consistent `0.975` container overhead, `BatchWriteMode`,
+  VFR stall cap, HDR->SDR BT.2390 tone mapping, mod-16 9:16 vertical crop).
+- `src/updater/github_updater.h/.cpp` — WinHTTP manual GitHub Releases checker
+  and BCrypt SHA-256 file verifier.
+- `src/ui/hotkey_manager.h/.cpp` — Non-swallowing Win32 Raw Input global hotkey
+  engine with 1500 ms self-healing auto-repeat filter, independent `XBUTTON1`/
+  `XBUTTON2` tracking, and modifier-aware PTT.
+- `src/ui/game_detector.h/.cpp` — Zero-hook foreground active-game detector
+  (`DWMWA_CLOAKED`, `WS_EX_TOOLWINDOW`/`WS_EX_NOACTIVATE`/`WS_CAPTION` filtering
+  + overlay/launcher ignore list + 15s sticky alt-tab grace in `RecorderService`).
+- `src/ui/overlay_hud.h/.cpp` — Optional DPI-aware click-through badge (OFF by
+  default, `CreateDIBSection` null check).
+- `src/ui/recorder_service.h/.cpp` — Session orchestrator (thread-safe `ClipsDir()`,
+  `.part`-aware mutex-guarded `MakeUniquePath`, live DSP update, CAS mic mute,
+  `auto_game` target switching + `ClearInputViewCaches()`, true QPC timestamps
+  for Instant Discord Proxy, EcoQoS `WorkerLoop`, dedicated `m_audioWorkerThread`
+  for non-blocking 48 kHz IEEE Float32 Stereo WAV audio extraction).
+- `src/ui/slowmo_worklet_js.h` — Real-time Chromium `AudioWorkletProcessor`
+  (`zerocap-slowmo`) served from `https://app.zerocap.local/slowmo-worklet.js`.
+- `src/ui/webview_host.h/.cpp` — Edge WebView2 host window on secure origin
+  `https://app.zerocap.local/index.html` (`--autoplay-policy=no-user-gesture-required
+  --disable-direct-composition-video-overlays --disable-features=DirectCompositionOverlay,UseSkiaGraphite`
+  to prevent Windows 11 MPO / 240Hz G-SYNC OLED screen flashes alongside DXGI DDA),
+  tray icon/menu, `https://clips.zerocap.local/` virtual host, UI-thread-only
+  STA `pendingAudioReqs` map for `https://audio.zerocap.local/` WAV streaming,
+  auto-suspend on minimize, automated `--smoke-qa` and `--benchmark-idle` hooks.
+- `src/ui/ui_html.h` — Embedded SPA HTML/CSS/JS split into `<14 KB` wide raw
+  string chunks (stays under MSVC C2026's 16,380-byte literal limit).
+- `src/ui/app_main.cpp` (single `GdiplusStartup`, `WM_ENDSESSION` clean shutdown,
+  manual-stop-respecting `autoStartReplayOnGame`), `src/ui/zerocap.rc`,
+  `src/ui/zerocap.manifest`.
+- `src/main.cpp` — Full CLI + automated `--test-qa`, `--test-blackwell`,
+  `--test-drift`, `--test-tonemap`, `--test-trim`, `--test-updater` suites.
+
+================================================================================
+3. VIDEO CAPTURE & SINGLE-PASS HLSL COMPUTE SHADER PIPELINE
+================================================================================
+A. **DXGI DDA (`capture_dda`)**:
+   - Primary monitor capture mode via `IDXGIOutput1::DuplicateOutput` /
+     `DuplicateOutput1` (`R16G16B16A16_FLOAT`, `R10G10B10A2_UNORM`,
+     `B8G8R8A8_UNORM`, `B8G8R8A8_UNORM_SRGB`).
+   - 4-slot GPU ring (`kRingSize = 4`), `0.45x` adaptive frame wait (eliminates
+     144 Hz / 165 Hz vsync aliasing collapse), `ID3D11Multithread::Enter/Leave`
+     around cursor compositing, validated cursor buffer bounds, fixed HotSpot &
+     `MASKED_COLOR` alpha blending, and automatic WGC fallback on rotated
+     portrait monitors.
+
+B. **WGC (`capture_wgc`)**:
+   - Used for single-window / `Auto Active Game` capture or automatic DDA
+     fallback (Optimus laptops / portrait displays).
+   - `Direct3D11CaptureFramePool::CreateFreeThreaded` (2 frames),
+     `IsBorderRequired(false)`, Win11 `MinUpdateInterval`, clean catch rollback.
+
+C. **Single-Pass HLSL Compute Shader (`video_processor`)**:
+   - Process-wide cached compiled `ID3DBlob` shaders (`D3DCOMPILE_OPTIMIZATION_LEVEL3`).
+   - Input spaces: `SdrBgra`, `ScRgbFp16`, `Hdr10Pq1010102`, `Hdr10PqP010`,
+     and `SdrBt709P010` (`gInputMode == 4` — preserves 10-bit BT.709 SDR clips
+     without corrupting them through PQ EOTF/BT.2020!).
+   - Output formats: `Nv12`, `P010` (HDR10), `P010Sdr` (10-bit BT.709 SDR).
+   - Wide-gamut negative scRGB preservation prior to BT.709->BT.2020 matrix,
+     exact Type-0 chroma siting, crop-aware 4x4 Lanczos2 scaler (`step = 1/gDstSize`),
+     PS `OMSetBlendState(nullptr)`, CTA-861.3 `MaxFALL` (`max(R,G,B)` pixel mean),
+     64-slot pool, cached SRVs/UAVs + `ClearInputViewCaches()`, `ID3D11Multithread`.
+
+================================================================================
+4. NATIVE NVENC 13.1 ENCODER & NVDEC / DAV1D DECODER
+================================================================================
+- Dynamic `nvEncodeAPI64.dll` probing (`maxMajor >= NVENCAPI_MAJOR_VERSION`),
+  pure 1-pass ASIC defaults (`P4`, `HQ`, `B=0`, `LA=0`, `AQ=off`,
+  `NV_ENC_SPLIT_DISABLE_MODE` when split-frame is off), async unmap-after-
+  `LockBitstream` rule, TF extra surface pool headroom (`+6` slots), 4x AV1 ROI
+  QP-delta scaling, Dual-NVENC 720p30 Instant Discord Proxy (true QPC timestamps,
+  gated on `m_replayWanted`), and `nvcuvid.dll` (`ulMaxDisplayDelay = 4`) +
+  `dav1d` fallback (`davStageTex.Reset()` on resize).
+
+================================================================================
+5. FRAME-ACCURATE A/V SYNC, MULTI-TRACK WASAPI & STUDIO CAPTURE DSP
+================================================================================
+- Shared QPC clock re-anchored immediately before `audio.Start()`; 1-frame video
+  PTS/DTS lookbehind in `MuxerFmp4`; ISO BMFF `elst` + `tkhd` duration alignment
+  with mid-stream Replay 1-packet AAC pre-roll protection.
+- Multi-track WASAPI (up to 6 discrete 48 kHz tracks, AAC-LC or bit-exact RFC
+  9639 FLAC): root-PID-first multi-process exe resolution (`Discord.exe`),
+  Float32-first process loopback, `eConsole`/`eCommunications` mic role parity,
+  `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR` safe fallback, 3 ms raised-cosine ramps
+  around silence gaps, `m_mixSkipFrames` inter-track MasterMix sync, ITU-R BS.775
+  clip-free 5.1/7.1 downmix, PI clock-drift resampler (`<2 ms` over 2 hours).
+- Capture Mic DSP Studio (`audio_dsp`): smooth 250 ms RMS auto-solo mono downmix,
+  click-free 6 ms Mute/PTT ramp, 80 Hz HPF, clean 256-pt STFT FFT denoiser,
+  smoothed-sidechain Noise Gate, 150 ms-release 3:1 Compressor, atomic peak-hold
+  VU metering (`ConsumePeakDb()`), and stereo-linked 100 ms `MasterMixLimiter`.
+
+================================================================================
+6. DUAL-MODE INSTANT REPLAY RING BUFFER (`ring_buffer`)
+================================================================================
+- **Zero-Wear RAM Ring (Default)**: 0 MB/hr SSD writes, `<1 ms` snapshots, up to
+  20m+ window, low-RAM auto-trim guard.
+- **Coalesced Low-I/O SSD Disk Cache (Optional)**: keyframe-aligned `.zcseg`
+  flushes every ~4 s or 16 MiB on `IoPriorityVeryLow` + Win11 EcoQoS background
+  thread (`<24 MiB` RAM cap), stale segment eviction on backpressure, B-frame
+  `maxPts` tracking, 1-packet AAC pre-roll inclusion, RAII auto-cleanup.
+
+================================================================================
+7. REAL-TIME AUDIOWORKLET AUTO-CINEMA & GUNSHOT/SFX FOCUS SLOW-MOTION ENGINE
+================================================================================
+NEVER `fetch()` full MP4s into JS `decodeAudioData()` AND NEVER use deprecated
+main-thread `ScriptProcessorNode`! Instead:
+
+A. **Secure Origin + Dedicated Audio Worker (`webview_host` + `recorder_service`)**:
+   - Host the Studio SPA at `https://app.zerocap.local/index.html` (`isSecureContext
+     === true`) with `CoreWebView2EnvironmentOptions` passing
+     `--autoplay-policy=no-user-gesture-required`.
+   - Serve `https://app.zerocap.local/slowmo-worklet.js` and load it into
+     `AudioContext.audioWorklet` via `fetch()` -> `Blob` URL -> `addModule(blobUrl)`
+     (immune to WebView2 custom-host Worklet network bypasses!).
+   - Run `RecorderService::ExtractClipAudioWav()` on a dedicated
+     `m_audioWorkerThread` (never blocked behind Discord exports or Replay saves!),
+     decoding ONLY the first audio stream via Media Foundation `IMFSourceReader`
+     into verified **48 kHz IEEE Float32 Stereo WAV (`wFormatTag = 3`)** with
+     forward-gap silence padding, returning a `45 s` window with `X-Audio-Start`
+     and `X-Audio-Duration` headers (`Access-Control-Allow-Origin: https://app.zerocap.local`).
+   - Keep ALL `ICoreWebView2WebResourceRequestedEventArgs` / `ICoreWebView2Deferral`
+     COM pointers strictly on the UI STA thread via `pendingAudioReqs` map; post
+     only pure C++ `AudioResourceResult*` back via `WM_WEBVIEW_AUDIO_DONE`.
+   - Coalesce concurrent JS fetches covering the same clip & window so rapid
+     speed button clicks never self-abort.
+
+B. **Sony Sound Engineer Real-Time `AudioWorkletProcessor` (`slowmo_worklet_js.h`)**:
+   Runs on Chromium's dedicated real-time audio render thread (`128`-sample
+   quantum, zero-copy `ArrayBuffer` transfer, seamless 45 s double-buffer roll):
+   1. **Look-Ahead Zero-Phase Gunshot / SFX Isolation Envelope (`analyzeSfxEnvelope`)**:
+      - Computed once on each 45 s window load (`<3 ms`): 160 Hz high-passed
+        sidechain (ignores wind/engine rumble), 64-sample (`1.33 ms`) peak+RMS
+        envelope, forward+backward minimum-tracking ambient floor, SNR + peak
+        prominence map, exact transient onset snapping (`32 ms` refractory catches
+        up to ~1800 RPM full-auto weapons), `2.7 ms` look-ahead pre-opening (initial
+        gunshot crack is NEVER clipped), and silky `320 ms` tail release.
+      - Suppresses ambient wind/drone/chatter smoothly by `-10 dB` (0.75x) down
+        to `-32 dB` (0.10x) while keeping gunshots, hitmarkers, and explosions at
+        full crisp `0 dB` clarity (1-click **SFX Focus** toggle, ON by default).
+   2. **Speed-Adaptive `Auto Cinema` Mode (Default; plus `Natural Pitch` & `Pure Varispeed`)**:
+      - **Zone A (`0.70x–2.00x`, `Auto: Clean Pitch`)**: Fixed True-Stereo
+        Transient-Locked WSOLA (`W = 1536`, `H = 768`, `Search = ±384`, stereo
+        Hann-weighted NCC excluding trivial self-match around `wsolaNatNext`,
+        transient-locked on gunshot onsets, fractional DAC rate interpolation).
+      - **Zone B (`0.42x–0.69x`, `Auto: Action Slow-Mo`)**: Pure **8-Tap Lanczos4
+        Windowed-Sinc** varispeed + Speed-Adaptive Studio EQ (48–62 Hz HPF,
+        245 Hz de-mud cut, 2.4 kHz clarity shelf) — ZERO overlap-add echoes!
+      - **Zone C (`0.10x–0.41x`, `Auto: Bullet-Time SFX`)**: **4-Voice Polyphonic
+        One-Shot Transient Engine** that plays each gunshot/impact ONCE at crisp
+        `0.42x–0.48x` 8-tap Lanczos4 (`2 ms` pre-attack, `3 ms` cosine fade-in,
+        `650 ms` exponential tail) layered over an attenuated smooth low-end bed
+        — ZERO metallic looping, ZERO robotic stuttering!
+   3. **Click-Free Engineering**:
+      - Smooth inaudible **Rate-PLL** (`±1.2%` max trim, `30 ms` deadband — zero
+        23.4 Hz read-pointer jump buzz!).
+      - `20 ms` equal-power raised-cosine crossfade on seeks AND live zone switches.
+      - `12 ms` click-free play/pause/EOF gain ramp.
+      - **C¹-continuous soft-knee master ceiling** (`0.88 + 0.12 * tanh((a - 0.88) / 0.12)`
+        — completely eliminates the `tanh(0.98) = 0.753` cliff crackle!).
+   4. Built-in `qaMeasure` DSP self-test measuring real loaded-clip RMS, peak
+      (`<= 1.0`), sample-to-sample max derivative (`< 0.12`), synthetic gunshot
+      isolation (`> 10 dB`), `shotPeakEnv > 0.75`, `avgAmbEnv < 0.15`, and exact
+      `onsetCount === 1`.
+
+================================================================================
+8. AUTOMATED VERIFICATION COMMANDS (MUST ALL PASS)
+================================================================================
+1. `maxframe_cli.exe --test-qa`: verifies Hotkeys, 20-min RingBuffer, 40s AV1+2xAAC
+   RAM & SSD Disk Cache replays + RAII cleanup, Variable-FPS & hitch A/V sync
+   (`<25 ms` error), 80s (>32-frag) + `resetOnSave` SSD saves (`<24 MiB` RAM),
+   Single-GOP Smart-Cut audio preservation + Capture DSP click/stereo-limiter QA,
+   Discord upfront feasibility guard, path-traversal guard, and Game Detector.
+2. `maxframe_cli.exe --test-blackwell`: verifies Compute Shader wide-gamut scRGB
+   + CTA-861.3 GPU `clli` + Hybrid flat MP4 + chapters, AV1 UHQ/TF/ROI/10-bit
+   SDR + Lanczos2 + 10-bit SDR Discord Export, RFC 9639 FLAC bit-exact round-trip
+   (`maxErr=0`) + STFT denoiser (`>=10 dB`), Dual-NVENC Instant Discord proxy,
+   and mod-16 9:16 vertical B-frame export + Smart Auto-Highlight detector.
+3. `maxframe_cli.exe --test-drift`: verifies QPC PI audio clock-drift lock
+   (`<2 ms` across clock skews).
+4. `maxframe_cli.exe --test-tonemap` & `--test-trim`: verifies all 4 tone-mapping
+   curves, full-frame P010 downscaling, and lossless/Smart-Cut trimming.
+5. `MaxFrame.exe --benchmark-idle 2`: verifies cold start (`<100 ms`) & idle tray
+   RAM (`~17–20 MB`).
+6. `MaxFrame.exe --smoke-qa 25 --smoke-clip <av1.mp4> --smoke-rename <clip2.mp4>`:
+   verifies `isSecureContext === true`, `audioWorkletActive === true`, all
+   speed-adaptive `Auto Cinema` badges, Float32 WAV extraction, Sony DSP QA
+   metrics (`realMaxDiff < 0.12`, `realPeak <= 1.0`, `sfxIsolationDb > 10 dB`,
+   `onsetCount === 1`), large AV1 playback & seek + canvas pixel luma, two-click
+   active clip Delete, active clip Rename, RAM/SSD toggle UI, all 6 FPS options,
+   and upfront Discord 10 MB feasibility blocking.
+
+Build the complete project, compile Release x64 with zero errors and zero
+warnings, run every automated verification suite until 100% PASS, and package
+the `<10 MB` portable ZIP with SHA-256 checksums.
