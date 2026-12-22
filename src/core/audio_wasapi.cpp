@@ -736,6 +736,8 @@ HRESULT AudioEngine::Initialize(
             } else if (rt->spec.micEndpointIndex >= 0 && static_cast<size_t>(rt->spec.micEndpointIndex) < micEndpoints.size()) {
                 rt->endpointId = micEndpoints[rt->spec.micEndpointIndex].id;
             }
+        } else if (rt->spec.mode == AudioTrackMode::SystemLoopback) {
+            rt->endpointId = rt->spec.systemDeviceId;
         }
 
         std::vector<uint8_t> asc;
@@ -802,7 +804,7 @@ void AudioEngine::OnDefaultDeviceChanged(bool isCapture) {
     for (auto& rt : m_tracks) {
         if (isCapture && rt->spec.mode == AudioTrackMode::Microphone && rt->endpointId.empty()) {
             rt->rebindRequested.store(true, std::memory_order_release);
-        } else if (!isCapture && rt->spec.mode == AudioTrackMode::SystemLoopback) {
+        } else if (!isCapture && rt->spec.mode == AudioTrackMode::SystemLoopback && rt->endpointId.empty()) {
             rt->rebindRequested.store(true, std::memory_order_release);
         }
     }
@@ -977,9 +979,13 @@ void AudioEngine::CaptureThreadFunc(TrackRuntime* track) {
                 isLoopback = true;
             }
         } else if (track->spec.mode == AudioTrackMode::SystemLoopback) {
-            hr = ActivateProcessLoopback(GetCurrentProcessId(), false, reinterpret_cast<void**>(client.GetAddressOf()));
-            if (SUCCEEDED(hr)) isProcessLoopback = true;
-            else hr = ActivateEndpointClient(false, L"", reinterpret_cast<void**>(client.GetAddressOf()));
+            // Endpoint-specific WASAPI Loopback (avoids global ProcessLoopback sweeping virtual mic
+            // render endpoints like "SteelSeries Sonar - Microphone" into System Audio!).
+            hr = ActivateEndpointClient(false, track->endpointId, reinterpret_cast<void**>(client.GetAddressOf()));
+            if (FAILED(hr) && !track->endpointId.empty()) {
+                hr = ActivateEndpointClient(false, L"", reinterpret_cast<void**>(client.GetAddressOf()));
+            }
+            isProcessLoopback = false;
             isLoopback = true;
         } else {
             hr = ActivateEndpointClient(true, track->endpointId, reinterpret_cast<void**>(client.GetAddressOf()));
@@ -1040,13 +1046,16 @@ void AudioEngine::CaptureThreadFunc(TrackRuntime* track) {
         } else {
             const DWORD eventFlags = (isLoopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0) | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
             const DWORD pollFlags = (isLoopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0);
-            WAVEFORMATEX wfxFloat = MakeWaveFormat(true, kTargetSampleRate, kTargetChannels);
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                eventFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                hnsBufferDur, 0, &wfxFloat, nullptr);
-            if (SUCCEEDED(hr)) {
-                sampleFmt = AudioSampleFormat::Float32; inRate = kTargetSampleRate; inChannels = kTargetChannels; initialized = true;
-            } else {
+            if (!isLoopback) {
+                WAVEFORMATEX wfxFloat = MakeWaveFormat(true, kTargetSampleRate, kTargetChannels);
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                    eventFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    hnsBufferDur, 0, &wfxFloat, nullptr);
+                if (SUCCEEDED(hr)) {
+                    sampleFmt = AudioSampleFormat::Float32; inRate = kTargetSampleRate; inChannels = kTargetChannels; initialized = true;
+                }
+            }
+            if (!initialized) {
                 WAVEFORMATEX* mixFmt = nullptr;
                 if (SUCCEEDED(client->GetMixFormat(&mixFmt)) && mixFmt) {
                     if (InspectWaveFormat(mixFmt, sampleFmt, inRate, inChannels, inChannelMask)) {
@@ -1436,7 +1445,9 @@ std::vector<AudioTrackSpec> BuildAudioTrackSpecsFromRouting(const AudioRoutingPa
 
     std::vector<AudioTrackSpec> sources;
     if (p.audioSystem && !hasAppFilter) {
-        sources.push_back({AudioTrackMode::SystemLoopback, L"SystemAudio", 0, L"", L"", -1, bps, p.codec, {}});
+        AudioTrackSpec sysSpec{AudioTrackMode::SystemLoopback, L"SystemAudio", 0, L"", L"", -1, bps, p.codec, {}};
+        sysSpec.systemDeviceId = p.audioSystemId;
+        sources.push_back(std::move(sysSpec));
     }
     if (!p.includeExe.empty()) {
         sources.push_back({AudioTrackMode::ProcessInclude, L"Game_" + p.includeExe, 0, p.includeExe, L"", -1, bps, p.codec, {}});

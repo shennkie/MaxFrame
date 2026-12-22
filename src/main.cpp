@@ -1212,9 +1212,11 @@ int RunQaSuite(const std::wstring& outDir) {
             {
                 zerocap::AudioRoutingParams p1{};
                 p1.audioMaster = true; p1.audioSystem = true; p1.audioMic = false;
+                p1.audioSystemId = L"{test-render-id}";
                 const auto t1 = zerocap::BuildAudioTrackSpecsFromRouting(p1);
                 const bool c1 = (t1.size() == 2 && t1[0].mode == zerocap::AudioTrackMode::MasterMix &&
-                                 t1[1].mode == zerocap::AudioTrackMode::SystemLoopback);
+                                 t1[1].mode == zerocap::AudioTrackMode::SystemLoopback &&
+                                 t1[1].systemDeviceId == L"{test-render-id}");
 
                 zerocap::AudioRoutingParams p2{};
                 p2.audioMaster = true; p2.audioSystem = false; p2.audioMic = false;
@@ -1269,10 +1271,34 @@ int RunQaSuite(const std::wstring& outDir) {
                 const bool ignoreOk = zerocap::IsIgnoredGameExe(L"MaxFrame.exe") &&
                                       zerocap::IsIgnoredGameExe(L"maxframe_cli.exe") &&
                                       !zerocap::IsIgnoredGameExe(L"r5apex.exe");
+
+                // Live endpoint-specific WASAPI loopback sanity test on default render endpoint
+                uint64_t liveLoopPkts = 0;
+                bool loopInitOk = false;
+                {
+                    zerocap::AudioEngine loopEng;
+                    zerocap::AudioTrackSpec ls{};
+                    ls.mode = zerocap::AudioTrackMode::SystemLoopback;
+                    ls.name = L"SystemAudio";
+                    ls.aacBitrateBps = 192000;
+                    ls.codec = zerocap::AudioCodec::AacLc;
+                    std::vector<zerocap::AudioTrackInfo> infos;
+                    LARGE_INTEGER qNow{};
+                    QueryPerformanceCounter(&qNow);
+                    const HRESULT ihr = loopEng.Initialize({ls}, qNow.QuadPart, [](zerocap::EncodedAudioPacket&&) {}, infos);
+                    if (SUCCEEDED(ihr) && SUCCEEDED(loopEng.Start())) {
+                        Sleep(350);
+                        liveLoopPkts = loopEng.TrackPacketsEncoded(0);
+                        loopInitOk = (liveLoopPkts >= 10);
+                    }
+                    loopEng.Stop();
+                }
+
                 const bool ok3g = c1 && c2 && c3 && c4 && (closedRms < 0.005) && (openRms > 0.15) &&
-                                  laltDownOk && laltUpOk && ignoreOk;
-                std::wprintf(L"  [3g] Settings Audit (Tracks/PTT/Ignore)   : %s (t=%d/%d/%d/%d, ptt=%.4f/%.3f, lalt=%d/%d, ign=%d)\n",
-                    ok3g ? L"PASS" : L"FAIL", c1, c2, c3, c4, closedRms, openRms, laltDownOk, laltUpOk, ignoreOk);
+                                  laltDownOk && laltUpOk && ignoreOk && loopInitOk;
+                std::wprintf(L"  [3g] Settings Audit & Loopback Endpoint   : %s (t=%d/%d/%d/%d, ptt=%.4f/%.3f, lalt=%d/%d, ign=%d, loopPkts=%llu)\n",
+                    ok3g ? L"PASS" : L"FAIL", c1, c2, c3, c4, closedRms, openRms, laltDownOk, laltUpOk, ignoreOk,
+                    static_cast<unsigned long long>(liveLoopPkts));
                 if (!ok3g) allOk = false;
             }
         }

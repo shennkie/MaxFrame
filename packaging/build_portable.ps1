@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.7.1",
+    [string]$Version = "0.7.2",
     [string]$BuildDir = "$PSScriptRoot\..\build",
     [string]$DistDir  = "$PSScriptRoot\..\dist"
 )
@@ -42,11 +42,11 @@ Usage:
 - Launch MaxFrame.exe --minimized to start straight in the system tray.
 - Advanced CLI / benchmark / QA utility is located in .\tools\maxframe_cli.exe.
 
-Key Features (v0.7.1 Auto-Start Fix, Game-Only Replay Mode & Complete Settings Audit):
-- Windows Auto-Start Fix: Start with Windows (HKCU\...\Run\MaxFrame) now works in both Portable and Installed modes and re-syncs automatically on launch when moved or upgraded.
-- Game-Only Instant Replay (Default) + Desktop Capture Toggle: new Game Only / Desktop: ON toggle right next to Instant Replay. In Game Only mode, Replay arms and stays idle (0% GPU/CPU capture) until a game launches, auto-starts when a game is detected, and pauses back to Armed ~3s after the game closes.
-- Complete Settings Audit & Live Hot-Apply: fixed Record Microphone recording when unchecked (hard-mutes live + cleanly drops/adds Microphone track), fixed audio track topology (no forced SystemLoopback when muted, no double-volume leak with Include/Exclude app filters), added real Push-to-Talk key picker (V, Caps Lock, Left Alt, Tilde, Mouse 4/5) with Raw Input modifier support, live-updated cursor/highlight/reset/chimes/quota, auto-restarted Replay on structural changes, and guarded early UI saves against overwriting monitor/mic/app selections.
-- MaxFrame Brand & Multi-Resolution Icon Suite, Streamlined Studio UX (100% of Features & Settings Preserved), Upfront Discord Feasibility Guard, Zero-Flicker OLED/240Hz Stability, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
+Key Features (v0.7.2 Isolated System Audio Loopback, Default Mic/Startup & Tray Alert):
+- Isolated System Audio Loopback + Output Device Picker: switched System Audio from global ProcessLoopback (which swept virtual mic render endpoints like SteelSeries Sonar - Microphone into System Audio, causing doubled voices and leaked mic audio) to endpoint-specific WASAPI Loopback on Default Playback or a pinned render endpoint ID.
+- Record Microphone & Start with Windows Default ON: fresh installs and migrated v0.7.1 configs automatically enable Record Microphone and HKCU Run\MaxFrame boot start (with native silent tray balloon confirmation on --minimized launch, zero screen overlays).
+- Live In-App Push-to-Talk Indicator: compact PTT: LIVE / GATED badge beside Push-to-Talk Mode in Settings -> Audio & Mic DSP (strictly in-app, zero overlays).
+- Windows Auto-Start Fix, Game-Only Instant Replay (Default) + Desktop Capture Toggle, Complete Settings Audit & Live Hot-Apply, MaxFrame Brand & Multi-Resolution Icon Suite, Streamlined Studio UX, Upfront Discord Feasibility Guard, Zero-Flicker OLED/240Hz Stability, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
 - Includes BUILD_REPLICA_PROMPT.txt: complete AI architecture prompt to rebuild an exact replica of MaxFrame v$cleanVer.
 
 Default Non-Swallowing Raw Input Hotkeys:

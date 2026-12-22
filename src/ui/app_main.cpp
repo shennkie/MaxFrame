@@ -124,6 +124,16 @@ HICON CreateStateTrayIconNoGdiInit(Gdiplus::Color c1, Gdiplus::Color c2, bool sh
     return icon;
 }
 
+void ShowTrayBalloon(AppCtx* ctx, const wchar_t* title, const wchar_t* body) {
+    if (!ctx || !ctx->nid.hWnd || !title || !body) return;
+    NOTIFYICONDATAW bn = ctx->nid;
+    bn.uFlags = NIF_INFO;
+    bn.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    wcsncpy_s(bn.szInfoTitle, title, _TRUNCATE);
+    wcsncpy_s(bn.szInfo, body, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &bn);
+}
+
 void UpdateTrayIconForState(AppCtx* ctx, zerocap::SessionState st) {
     if (!ctx || !ctx->nid.hWnd) return;
     const bool isRec = (st == zerocap::SessionState::Recording || st == zerocap::SessionState::BothActive);
@@ -516,7 +526,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         exitCode = (ctrlOk && navOk && pingOk && qaGot && qaOk) ? 0 : 1;
     } else {
         if (service.GetSettings().autoStartReplayOnLaunch) service.ToggleReplay();
-        if (!startMinimized) webview.Open(nullptr);
+        if (!startMinimized) {
+            webview.Open(nullptr);
+        } else {
+            const wchar_t* msg = service.GetSettings().recordDesktop
+                ? L"Instant Replay is ready in the tray (Desktop + Game capture)."
+                : L"Game-Only Instant Replay is ready - capture starts automatically when a game launches.";
+            ShowTrayBalloon(&ctx, L"MaxFrame running in system tray", msg);
+        }
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);

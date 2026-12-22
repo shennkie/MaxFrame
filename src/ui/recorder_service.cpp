@@ -585,6 +585,7 @@ void RecorderService::LoadSettings() {
         getS("customClipsDir", m_settings.customClipsDir);
         getB("audioMaster", m_settings.audioMaster);
         getB("audioSystem", m_settings.audioSystem);
+        getS("audioSystemId", m_settings.audioSystemId);
         getB("audioMic", m_settings.audioMic);
         getS("audioMicId", m_settings.audioMicId);
         if (j.contains("audioMicIndex") && j["audioMicIndex"].is_number_integer()) {
@@ -633,7 +634,14 @@ void RecorderService::LoadSettings() {
             m_settings.autoStartReplayOnGame = true;
             migrated = true;
         }
-        m_settings.settingsVersion = 6;
+        // One-time v0.7.2 migration (settingsVersion <= 6):
+        // defaults Record Microphone ON and Start with Windows ON.
+        if (loadedVersion < 7) {
+            m_settings.audioMic = true;
+            m_settings.startWithWindows = true;
+            migrated = true;
+        }
+        m_settings.settingsVersion = 7;
     } catch (...) {}
     if (migrated) {
         SaveSettings();
@@ -702,6 +710,7 @@ std::vector<AudioTrackSpec> RecorderService::BuildAudioTrackSpecs(const AppSetti
     AudioRoutingParams p;
     p.audioMaster = cfg.audioMaster;
     p.audioSystem = cfg.audioSystem;
+    p.audioSystemId = cfg.audioSystemId;
     p.audioMic = cfg.audioMic;
     p.micMuted = micMuted;
     p.audioMicId = cfg.audioMicId;
@@ -796,6 +805,7 @@ void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
             if (j.contains("maxClipsGb") && j["maxClipsGb"].is_number()) m_settings.maxClipsGb = std::max(0.0, j["maxClipsGb"].get<double>());
             if (j.contains("audioMaster") && j["audioMaster"].is_boolean()) m_settings.audioMaster = j["audioMaster"].get<bool>();
             if (j.contains("audioSystem") && j["audioSystem"].is_boolean()) m_settings.audioSystem = j["audioSystem"].get<bool>();
+            if (j.contains("audioSystemId") && j["audioSystemId"].is_string()) m_settings.audioSystemId = U8ToW(j["audioSystemId"].get<std::string>());
             if (j.contains("audioMic") && j["audioMic"].is_boolean()) m_settings.audioMic = j["audioMic"].get<bool>();
             if (j.contains("audioMicId") && j["audioMicId"].is_string()) m_settings.audioMicId = U8ToW(j["audioMicId"].get<std::string>());
             if (j.contains("audioMicIndex") && j["audioMicIndex"].is_number_integer()) m_settings.audioMicIndex = j["audioMicIndex"].get<int>();
@@ -818,7 +828,7 @@ void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
                 if (d.contains("compressor") && d["compressor"].is_boolean()) m_settings.micDsp.compressorEnabled = d["compressor"].get<bool>();
                 if (d.contains("pushToTalk") && d["pushToTalk"].is_boolean()) m_settings.micDsp.pushToTalk = d["pushToTalk"].get<bool>();
             }
-            m_settings.settingsVersion = 6;
+            m_settings.settingsVersion = 7;
             next = m_settings;
             regStart = next.startWithWindows;
             deskMode = next.recordDesktop;
@@ -842,6 +852,7 @@ void RecorderService::UpdateSettingsFromJson(const std::wstring& jsonW) {
                 (next.maxRamMb != prev.maxRamMb) || (next.maxDiskMb != prev.maxDiskMb) ||
                 (next.replayDiskDir != prev.replayDiskDir) ||
                 (next.audioMaster != prev.audioMaster) || (next.audioSystem != prev.audioSystem) ||
+                (next.audioSystemId != prev.audioSystemId) ||
                 (next.audioMic != prev.audioMic) || (next.audioMicId != prev.audioMicId) ||
                 (next.audioBitrateKbps != prev.audioBitrateKbps) || (next.audioCodec != prev.audioCodec) ||
                 (next.includeExe != prev.includeExe) || (next.excludeExe != prev.excludeExe);
@@ -1261,8 +1272,13 @@ bool RecorderService::ToggleMicMute() {
 
 void RecorderService::SetPttActive(bool active) {
     m_pttActive.store(active, std::memory_order_release);
-    std::lock_guard<std::mutex> lock(m_audioPtrMutex);
-    if (m_liveAudio) m_liveAudio->SetPttActive(active);
+    {
+        std::lock_guard<std::mutex> lock(m_audioPtrMutex);
+        if (m_liveAudio) m_liveAudio->SetPttActive(active);
+    }
+    if (HasUiListener()) {
+        EmitJson(BuildStateJson());
+    }
 }
 
 void RecorderService::StopSessionAsync() {
@@ -2265,6 +2281,9 @@ std::wstring RecorderService::BuildStateJson() const {
     j["droppedFrames"] = m_droppedFrames.load(std::memory_order_acquire);
     j["recoveries"] = m_recoveries.load(std::memory_order_acquire);
     j["micMuted"] = m_micMuted.load(std::memory_order_acquire);
+    j["pttEnabled"] = (curSettings.audioMic && curSettings.micDsp.pushToTalk);
+    j["pttActive"] = m_pttActive.load(std::memory_order_acquire);
+    j["pttKey"] = WToU8(curSettings.pttKey);
     j["micPeakDb"] = m_micPeakDb.load(std::memory_order_acquire);
     j["sysPeakDb"] = m_sysPeakDb.load(std::memory_order_acquire);
     j["discordProxyActive"] = m_discordProxyActive.load(std::memory_order_acquire);
@@ -2360,6 +2379,7 @@ std::wstring RecorderService::BuildSettingsJson() const {
     j["customClipsDir"] = WToU8(s.customClipsDir);
     j["audioMaster"] = s.audioMaster;
     j["audioSystem"] = s.audioSystem;
+    j["audioSystemId"] = WToU8(s.audioSystemId);
     j["audioMic"] = s.audioMic;
     j["audioMicId"] = WToU8(s.audioMicId);
     j["audioMicIndex"] = s.audioMicIndex;
@@ -2388,6 +2408,7 @@ std::wstring RecorderService::BuildProbeJson() const {
     const auto monitors = EnumerateMonitors(adapters);
     const int nvIdx = FindPrimaryNvidiaAdapter(adapters);
     const auto mics = EnumerateAudioEndpoints(true);
+    const auto renderDevs = EnumerateAudioEndpoints(false);
 
     json j;
     j["type"] = "probe";
@@ -2469,6 +2490,15 @@ std::wstring RecorderService::BuildProbeJson() const {
             {"id", WToU8(m.id)},
             {"name", WToU8(m.friendlyName)},
             {"isDefault", m.isDefault}
+        });
+    }
+    j["renderDevices"] = json::array();
+    for (const auto& r : renderDevs) {
+        j["renderDevices"].push_back({
+            {"index", r.index},
+            {"id", WToU8(r.id)},
+            {"name", WToU8(r.friendlyName)},
+            {"isDefault", r.isDefault}
         });
     }
     return U8ToW(j.dump());

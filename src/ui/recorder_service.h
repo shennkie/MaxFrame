@@ -66,7 +66,7 @@ struct AppSettings {
     bool autoDetectGames = true;
     bool recordDesktop = false;          // Default Game Only — waits for a game before starting Instant Replay
     bool autoStartReplayOnGame = true;
-    bool startWithWindows = false;
+    bool startWithWindows = true;
     bool autoStartReplayOnLaunch = false;
     double maxClipsGb = 0.0;             // 0 = unlimited
     std::wstring customClipsDir;
@@ -74,7 +74,8 @@ struct AppSettings {
     // Audio routing (persisted by .exe name & immutable WASAPI Device ID — never ephemeral PIDs!)
     bool audioMaster = true;
     bool audioSystem = true;
-    bool audioMic = false;
+    std::wstring audioSystemId;
+    bool audioMic = true;
     std::wstring audioMicId;
     int audioMicIndex = -1;
     uint32_t audioBitrateKbps = 192;
@@ -87,7 +88,7 @@ struct AppSettings {
     HotkeyConfig hotkeys;
     std::wstring pttKey = L"V";          // "V", "CAPS", "LALT", "TILDE", "MOUSE4", "MOUSE5"
 
-    int settingsVersion = 6;
+    int settingsVersion = 7;
     std::wstring updateRepo = L"shennkie/MaxFrame";
 };
 

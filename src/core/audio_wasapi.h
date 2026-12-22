@@ -47,6 +47,7 @@ struct AudioTrackSpec {
     uint32_t aacBitrateBps = 192000;
     AudioCodec codec = AudioCodec::AacLc;
     TrackDspConfig dsp;
+    std::wstring systemDeviceId; // Optional pinned WASAPI render endpoint ID for SystemLoopback
 };
 
 using AudioPacketBytes = std::shared_ptr<const std::vector<uint8_t>>;
@@ -82,6 +83,7 @@ struct AudioRoutingParams {
     bool micMuted = false;
     std::wstring audioMicId;
     int audioMicIndex = -1;
+    std::wstring audioSystemId;
     uint32_t audioBitrateKbps = 192;
     AudioCodec codec = AudioCodec::AacLc;
     std::wstring includeExe;

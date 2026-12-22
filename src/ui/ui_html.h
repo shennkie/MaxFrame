@@ -4,7 +4,7 @@
 
 namespace zerocap {
 
-// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.1 WebView2 shell.
+// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.2 WebView2 shell.
 // - Zero external CDNs, zero telemetry, zero innerHTML with untrusted data (100% DOM textContent)
 // - Streamlined Studio layout: big video player on the left, calm Clips rail on the right,
 //   unified playback bar + direct one-click Slow-Mo strip, pop-out Trim & Discord/Share drawers
@@ -859,7 +859,8 @@ inline std::wstring GetZeroCapUiHtml() {
               <h2>Multi-Track WASAPI Routing</h2>
               <div class="row"><label>Track 1: Master Mix (Soft Limiter)</label><input id="audioMaster" type="checkbox" checked onchange="save()"></div>
               <div class="row"><label>System Audio (PC Sounds)</label><input id="audioSystem" type="checkbox" checked onchange="save()"></div>
-              <div class="row"><label>Record Microphone</label><input id="audioMic" type="checkbox" onchange="save()"></div>
+              <div class="row"><label>System Output Device (Locked ID)</label><select id="audioSystemId" onchange="save()"><option value="">Default Playback Device</option></select></div>
+              <div class="row"><label>Record Microphone</label><input id="audioMic" type="checkbox" checked onchange="save()"></div>
               <div class="row"><label>Microphone Device (Locked ID)</label><select id="audioMicId" onchange="save()"><option value="">Default Capture Mic</option></select></div>
               <div class="row"><label>Audio Codec</label>
                 <select id="audioCodec" onchange="save()">
@@ -896,7 +897,7 @@ inline std::wstring GetZeroCapUiHtml() {
               <div class="row"><label>Noise Gate</label><input id="dspGate" type="checkbox" onchange="save()"></div>
               <div class="row"><label>Gate Threshold (dB)</label><input id="dspGateDb" type="number" min="-80" max="-10" step="1" value="-42" onchange="save()"></div>
               <div class="row"><label>3:1 Voice Compressor</label><input id="dspComp" type="checkbox" checked onchange="save()"></div>
-              <div class="row"><label>Push-to-Talk Mode</label><input id="dspPtt" type="checkbox" onchange="save()"></div>
+              <div class="row"><label>Push-to-Talk Mode</label><div style="display:flex;align-items:center;gap:8px;"><span id="pttBadge" class="audio-badge" style="display:none;">PTT: GATED</span><input id="dspPtt" type="checkbox" onchange="save()"></div></div>
               <div class="row"><label>Push-to-Talk Key</label>
                 <select id="pttKey" onchange="save()">
                   <option value="V">V</option>
@@ -942,7 +943,7 @@ inline std::wstring GetZeroCapUiHtml() {
                     <option value="high">High (Frequent Highlights)</option>
                   </select>
                 </div>
-                <div class="row"><label>Start with Windows (Tray)</label><input id="startWithWindows" type="checkbox" onchange="save()"></div>
+                <div class="row"><label>Start with Windows (Tray)</label><input id="startWithWindows" type="checkbox" checked onchange="save()"></div>
                 <div class="row"><label>Auto-Start Replay on Launch</label><input id="autoStartReplayOnLaunch" type="checkbox" onchange="save()"></div>
               </div>
             </div>
@@ -1005,6 +1006,7 @@ let clipsLoaded = false;
 let probeLoaded = false;
 let procsLoaded = false;
 let savedMicId = '';
+let savedSystemId = '';
 let savedIncludeExe = '';
 let savedExcludeExe = '';
 let updateRepoUrl = '';
@@ -1103,6 +1105,7 @@ function el(tag, cls, txt) {
 function save() {
   if (probeLoaded) {
     savedMicId = audioMicId.value;
+    savedSystemId = audioSystemId.value;
     savedMonitorIndex = Number(monitorIndex.value || 0);
   }
   if (procsLoaded) {
@@ -1156,6 +1159,7 @@ function save() {
     maxClipsGb: Number(maxClipsGb.value || 0),
     audioMaster: audioMaster.checked,
     audioSystem: audioSystem.checked,
+    audioSystemId: probeLoaded ? audioSystemId.value : savedSystemId,
     audioMic: audioMic.checked,
     audioMicId: probeLoaded ? audioMicId.value : savedMicId,
     audioBitrateKbps: Number(audioBitrateKbps.value || 192),
@@ -1921,8 +1925,14 @@ function applyState(m) {
   if (m.captureTargetLabel) setTxt(telTarget, m.captureTargetLabel);
   telTarget.classList.toggle('locked', Boolean(m.windowLocked || (m.activeGame && m.activeGame.length > 0)));
   if (m.activeEncoder) setTxt(telEnc, m.activeEncoder);
-  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.1'));
+  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.2'));
   setTxt(btnMicMute, m.micMuted ? 'Unmute Mic (Alt+M)' : 'Mute Mic (Alt+M)');
+  if (pttBadge) {
+    pttBadge.style.display = m.pttEnabled ? 'inline-block' : 'none';
+    const pk = m.pttKey || 'V';
+    setTxt(pttBadge, m.pttActive ? ('PTT: LIVE [' + pk + ']') : ('PTT: GATED [' + pk + ']'));
+    pttBadge.className = 'audio-badge' + (m.pttActive ? ' wa' : '');
+  }
   if (activeTab === 'settings' && activeSetCat === 'audio') {
     setDbBar(vuMic, dbMic, m.micPeakDb);
     setDbBar(vuSys, dbSys, m.sysPeakDb);
@@ -1975,7 +1985,7 @@ function applySettings(s) {
   autoDetectGames.checked = s.autoDetectGames !== false;
   recordDesktop.checked = !!s.recordDesktop;
   autoStartReplayOnGame.checked = s.autoStartReplayOnGame !== false;
-  startWithWindows.checked = !!s.startWithWindows;
+  startWithWindows.checked = s.startWithWindows !== false;
   autoStartReplayOnLaunch.checked = !!s.autoStartReplayOnLaunch;
   pttKey.value = s.pttKey || 'V';
   if (btnDesktopCap) {
@@ -1986,7 +1996,8 @@ function applySettings(s) {
   clipsDirText.textContent = s.clipsDir || '';
   audioMaster.checked = s.audioMaster !== false;
   audioSystem.checked = s.audioSystem !== false;
-  audioMic.checked = !!s.audioMic;
+  savedSystemId = s.audioSystemId || '';
+  audioMic.checked = s.audioMic !== false;
   savedMicId = s.audioMicId || '';
   audioBitrateKbps.value = String(s.audioBitrateKbps || 192);
   audioCodec.value = s.audioCodec || 'aac';
@@ -2055,6 +2066,16 @@ function applyProbe(p) {
     audioMicId.appendChild(o);
   }
   audioMicId.value = savedMicId;
+  audioSystemId.textContent = '';
+  const defSysOpt = el('option', '', 'Default Playback Device');
+  defSysOpt.value = '';
+  audioSystemId.appendChild(defSysOpt);
+  for (const r of (p.renderDevices || [])) {
+    const o = el('option', '', r.name + (r.isDefault ? ' [Default]' : ''));
+    o.value = r.id;
+    audioSystemId.appendChild(o);
+  }
+  audioSystemId.value = savedSystemId;
   probeLoaded = true;
   updateRamEstimate();
 }
@@ -2402,7 +2423,7 @@ async function runSmokeQa(clipLarge, clipRename) {
     const guardBlockOk = !evaluateUiDiscordFeasibility(740, 9.95).canFit && evaluateUiDiscordFeasibility(30, 9.95).canFit;
     const desktopToggleOk = Boolean(btnDesktopCap && recordDesktop && recordDesktop.checked === false);
     const pttVals = pttKey ? Array.from(pttKey.options).map(o => o.value) : [];
-    const settingsAuditOk = Boolean(audioMic && audioMic.checked === false && ['V', 'CAPS', 'LALT', 'TILDE', 'MOUSE4', 'MOUSE5'].every(v => pttVals.includes(v)));
+    const settingsAuditOk = Boolean(audioMic && audioMic.checked === true && startWithWindows && startWithWindows.checked === true && audioSystemId && pttBadge && ['V', 'CAPS', 'LALT', 'TILDE', 'MOUSE4', 'MOUSE5'].every(v => pttVals.includes(v)));
     await sleep(100);
     checks.desktopToggleOk = desktopToggleOk;
     checks.settingsAuditOk = settingsAuditOk;
