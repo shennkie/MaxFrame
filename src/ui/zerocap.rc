@@ -3,8 +3,8 @@
 101 ICON "maxframe.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,7,5,0
- PRODUCTVERSION 0,7,5,0
+ FILEVERSION 0,7,6,0
+ PRODUCTVERSION 0,7,6,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MaxFrame"
             VALUE "FileDescription", "MaxFrame - Hardware Instant Replay & Clip Studio for NVIDIA GPUs"
-            VALUE "FileVersion", "0.7.5.0"
+            VALUE "FileVersion", "0.7.6.0"
             VALUE "InternalName", "MaxFrame"
             VALUE "OriginalFilename", "MaxFrame.exe"
             VALUE "ProductName", "MaxFrame"
-            VALUE "ProductVersion", "0.7.5.0"
+            VALUE "ProductVersion", "0.7.6.0"
         END
     END
     BLOCK "VarFileInfo"

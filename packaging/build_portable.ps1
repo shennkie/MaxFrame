@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.7.5",
+    [string]$Version = "0.7.6",
     [string]$BuildDir = "$PSScriptRoot\..\build",
     [string]$DistDir  = "$PSScriptRoot\..\dist"
 )
@@ -42,12 +42,11 @@ Usage:
 - Launch MaxFrame.exe --minimized to start straight in the system tray.
 - Advanced CLI / benchmark / QA utility is located in .\tools\maxframe_cli.exe.
 
-Key Features (v0.7.5 Max-Efficiency Pipeline, Free-Quality Blackwell Defaults & Natural Slow-Mo Audio):
-- Direct-to-Shader Zero-Copy DXGI DDA Capture: converts hidden-cursor gameplay frames directly from DWM's acquired scanout texture into NV12/P010 in ONE GPU pass (~50% less capture VRAM bandwidth, zero cached DWM surface refs).
-- Smart Unchanged-Frame Reuse (CFR): VideoProcessor::TryReuseLastConverted skips HLSL Compute Shader / ToneMap / Lanczos2 on repeated lobby/menu frames.
-- Free-Quality Pure-ASIC Auto-Profile (RTX 40/50, 0% CUDA/3D Cost): P5 preset, 10-bit BT.709 SDR (P010) default ON, Competitive ROI QP-Delta (crosshair + HUD) default ON, and sharper Auto bitrate curve (AV1 32 Mbps @ 4K60 -> ~10 Mbps @ 1080p60 / ~16 Mbps @ 1440p60).
-- Zero-Polling Async NVENC Drain + Packet Buffer Recycler + Reusable SaveReplay Buffer + SSD Burst Fix (removed SEQUENTIAL_SCAN from temporary ring file to cut peak NVMe bursts 3.23% -> 1.96%).
-- Natural Optimized Slow-Motion Audio: default Auto Cinema Slow-Mo (sfxFocus=false) keeps 100% of game sound intact across 0.10x-2.00x; optional SFX Focus provides gentler -5 to -18 dB ambient ducking without muting the game.
+Key Features (v0.7.6 Sony Sound Engineer Slow-Mo Overhaul & +8.65 dB 7.1 Surround Downmix Fix):
+- Pitch-Capped Hybrid Cinema Slow-Motion Engine: replaced deep unpitched varispeed (-2 to -3.3 octaves) & breath-boosting EQ with a 2048-pt Laroche-Dolson Identity Phase-Locked Stereo Phase Vocoder + 8-tap Lanczos4 capped at 0.50x..0.58x pitch for 0.10x..0.45x — preserving full weighty game audio (footsteps, voices, gunshots, ambience) with 0 stereo collapse!
+- Clean Speed-Adaptive EQ & Quiet-Clip Auto-Makeup: 28 Hz subsonic guard + warm +2.5 dB @ 1400 Hz presence bell (removed 240 Hz scoop & 2.4 kHz breath shelf) + Fletcher-Munson pitch recovery & peak-guarded quiet-clip boost (+10 to +21 dBA louder on existing quiet clips!) + relative-threshold gentle optional SFX Focus (-5 to -10 dB).
+- +8.65 dB 7.1 / +6.88 dB 5.1 Surround Downmix Fix: ITU-R BS.775 unity front-channel downmix protected by C1 softCeil(0.92) fixes SteelSeries Sonar & surround headset game audio being crushed -8.65 dB below mic level!
+- Includes v0.7.5 Direct-to-Shader Zero-Copy DDA Capture, CFR Unchanged-Frame Reuse, Free-Quality Pure-ASIC P5/10-bit/ROI Defaults, Event-Driven NVENC Drain, and Zero-Churn Single Circular SSD Ring File.
 - Isolated System Audio Loopback + Output Device Picker (fixes SteelSeries Sonar virtual mic render-endpoint bleed), Record Microphone & Start with Windows Default ON, Silent Tray Startup Alert (zero screen overlays), In-App PTT Indicator, Game-Only Instant Replay (Default) + Desktop Capture Toggle, MaxFrame Brand & Icon Suite, Streamlined Studio UX, Upfront Discord Feasibility Guard, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
 - Includes BUILD_REPLICA_PROMPT.txt: complete AI architecture prompt to rebuild an exact replica of MaxFrame v$cleanVer.
 

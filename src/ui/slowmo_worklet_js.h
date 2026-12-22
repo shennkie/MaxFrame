@@ -70,7 +70,80 @@ function sampleSincStereo(chL, chR, len, pos, step, out) {
   out[1] = sumR * inv;
 }
 
-// Pre-computes zero-phase look-ahead Gunshot/SFX Focus envelope & transient onset map on window load (<3 ms for 45s!).
+const PV_N = 2048;
+const PV_HALF = 1024;
+const PV_HS = 512;
+const PV_RING = 4096;
+const PV_RING_MASK = 4095;
+const PV_HANN = new Float32Array(PV_N);
+const PV_BITREV = new Uint16Array(PV_N);
+const PV_COS = new Float32Array(PV_HALF);
+const PV_SIN = new Float32Array(PV_HALF);
+for (let i = 0; i < PV_N; i++) {
+  PV_HANN[i] = 0.5 * (1.0 - Math.cos((2.0 * PI * i) / PV_N));
+  let x = i, r = 0;
+  for (let b = 0; b < 11; b++) { r = (r << 1) | (x & 1); x >>>= 1; }
+  PV_BITREV[i] = r;
+}
+for (let i = 0; i < PV_HALF; i++) {
+  const a = (-2.0 * PI * i) / PV_N;
+  PV_COS[i] = Math.cos(a);
+  PV_SIN[i] = Math.sin(a);
+}
+
+// Allocation-free in-place 2048-pt radix-2 FFT (invert=true scales by 1/PV_N).
+function fftRadix2(re, im, invert) {
+  for (let i = 0; i < PV_N; i++) {
+    const j = PV_BITREV[i];
+    if (j > i) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  for (let len = 2; len <= PV_N; len <<= 1) {
+    const half = len >> 1;
+    const step = PV_N / len;
+    for (let i = 0; i < PV_N; i += len) {
+      for (let j = 0; j < half; j++) {
+        const tw = j * step;
+        const wr = PV_COS[tw];
+        const wi = invert ? -PV_SIN[tw] : PV_SIN[tw];
+        const a = i + j;
+        const b = a + half;
+        const vr = re[b] * wr - im[b] * wi;
+        const vi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - vr;
+        im[b] = im[a] - vi;
+        re[a] += vr;
+        im[a] += vi;
+      }
+    }
+  }
+  if (invert) {
+    const inv = 1.0 / PV_N;
+    for (let i = 0; i < PV_N; i++) { re[i] *= inv; im[i] *= inv; }
+  }
+}
+
+// 8-tap band-limited Lanczos4 reader over a power-of-2 circular stereo ring buffer.
+function sampleSincRingStereo(ringL, ringR, ringPos, step, out) {
+  const idx = Math.floor(ringPos);
+  const frac = ringPos - idx;
+  const scale = step > 1.02 ? (1.0 / step) : 1.0;
+  let sumL = 0.0, sumR = 0.0, wSum = 0.0;
+  for (let k = -3; k <= 4; k++) {
+    const si = (idx + k) & PV_RING_MASK;
+    const w = lanczos4((k - frac) * scale);
+    sumL += ringL[si] * w;
+    sumR += ringR[si] * w;
+    wSum += w;
+  }
+  const inv = Math.abs(wSum) > 1e-6 ? (1.0 / wSum) : 1.0;
+  out[0] = sumL * inv;
+  out[1] = sumR * inv;
+}
+
+// Pre-computes clip RMS/peak + relative zero-phase Gunshot/SFX Focus envelope (<3 ms for 45s!).
 function analyzeSfxEnvelope(chL, chR, sr) {
   const len = chL.length;
   const blocks = Math.max(1, Math.ceil(len / ENV_STEP));
@@ -78,6 +151,16 @@ function analyzeSfxEnvelope(chL, chR, sr) {
   const floor = new Float32Array(blocks);
   const sfxEnv = new Float32Array(blocks);
   const onset = new Uint8Array(blocks);
+
+  // Measure active clip RMS & peak so thresholds & quiet-clip auto-makeup adapt to ANY recording level!
+  let actSq = 0.0, actN = 0, clipPeak = 0.0;
+  for (let i = 0; i < len; i++) {
+    const l = chL[i], r = chR[i];
+    const a = Math.max(Math.abs(l), Math.abs(r));
+    if (a > clipPeak) clipPeak = a;
+    if (a > 0.003) { actSq += 0.5 * (l * l + r * r); actN++; }
+  }
+  const clipRms = actN > 0 ? Math.sqrt(actSq / actN) : 0.05;
 
   // 1-pole ~160 Hz high-pass on sidechain so wind/engine rumble never triggers gun detector
   const hpAlpha = Math.exp((-2.0 * PI * 160.0) / Math.max(8000, sr));
@@ -101,38 +184,40 @@ function analyzeSfxEnvelope(chL, chR, sr) {
   }
 
   // Forward + backward minimum-tracking ambient bed floor (zero lag!)
-  let f = peak[0] || 0.002;
+  let f = peak[0] || 0.0015;
   for (let b = 0; b < blocks; b++) {
     const p = peak[b];
     f = (p < f) ? (f * 0.92 + p * 0.08) : (f * 0.9992 + p * 0.0008);
     floor[b] = f;
   }
-  f = peak[blocks - 1] || 0.002;
+  f = peak[blocks - 1] || 0.0015;
   for (let b = blocks - 1; b >= 0; b--) {
     const p = peak[b];
     f = (p < f) ? (f * 0.92 + p * 0.08) : (f * 0.9992 + p * 0.0008);
     floor[b] = Math.min(floor[b], f);
   }
 
-  // Transient/SFX prominence activation (guns, impacts, hitmarkers, explosions vs ambient wind/chatter)
+  // Relative transient/SFX prominence activation (works identically at -16 dBFS AND -38 dBFS!)
+  const bedFloorMin = Math.max(0.0015, clipRms * 0.18);
+  const absThresh = Math.max(0.04, clipRms * 2.5);
+  const absSpan = Math.max(0.05, clipRms * 4.0);
   for (let b = 0; b < blocks; b++) {
-    const bed = Math.max(floor[b], 0.0022);
+    const bed = Math.max(floor[b], bedFloorMin);
     const snr = peak[b] / bed;
-    const absBoost = peak[b] > 0.14 ? Math.min(1.0, (peak[b] - 0.14) * 3.5) : 0.0;
+    const absBoost = peak[b] > absThresh ? Math.min(1.0, (peak[b] - absThresh) / absSpan) : 0.0;
     const act = Math.max(0.0, Math.min(1.0, (snr - 1.85) / 2.45 + absBoost * 0.45));
     sfxEnv[b] = act;
   }
 
-  // Detect sharp transient onsets (for 1-shot Bullet-Time gunshot trigger & WSOLA transient lock)
-  // Minimum 32 ms retrigger refractory (~24 blocks) catches rapid automatic weapons (~1800 RPM) cleanly!
+  // Detect sharp transient onsets relative to clipRms
+  const onsetFloor = Math.max(0.015, clipRms * 0.9);
   let cooldown = 0;
   for (let b = 2; b < blocks - 2; b++) {
     if (cooldown > 0) { cooldown--; continue; }
     const prev = 0.5 * (peak[b - 1] + peak[b - 2]);
     const cur = peak[b];
-    const bed = Math.max(floor[b], 0.003);
-    if (cur > bed * 2.5 && cur > prev * 1.45 && cur > 0.028) {
-      // Snap to local peak within next 3 blocks (~4 ms) so trigger lands on exact gunshot transient
+    const bed = Math.max(floor[b], bedFloorMin);
+    if (cur > bed * 2.5 && cur > prev * 1.45 && cur > onsetFloor) {
       let bestB = b;
       let bestP = cur;
       const hi = Math.min(blocks - 1, b + 3);
@@ -157,7 +242,7 @@ function analyzeSfxEnvelope(chL, chR, sr) {
     if (held > sfxEnv[b]) sfxEnv[b] = held;
   }
 
-  return { sfxEnv, onset, blocks };
+  return { sfxEnv, onset, blocks, clipRms, clipPeak };
 }
 )JS";
 
@@ -223,6 +308,8 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     this.sfxEnv = null;
     this.onset = null;
     this.envBlocks = 0;
+    this.clipRms = 0.1;
+    this.clipPeak = 0.5;
     this.startSec = 0;
     this.srcRate = 48000;
     this.speed = 1.0;
@@ -254,12 +341,36 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     this.wsolaOutPrevL = 0;
     this.wsolaOutPrevR = 0;
 
-    // Bullet-Time Polyphonic One-Shot Transient Voices (4 voices, ZERO echo!)
+    // Bullet-Time Polyphonic One-Shot Transient Voices (retained for optional fallback)
     this.voices = [];
     for (let i = 0; i < 4; i++) {
       this.voices.push({ active: false, pos: 0, age: 0, maxAge: 28000, rate: 0.45 });
     }
     this.lastTriggeredBlock = -100;
+
+    // Pre-allocated Pitch-Capped Stereo Phase-Locked Vocoder (Zone C: 0.10x..0.45x — zero GC in process()!)
+    this.pvReL = new Float32Array(PV_N);
+    this.pvImL = new Float32Array(PV_N);
+    this.pvReR = new Float32Array(PV_N);
+    this.pvImR = new Float32Array(PV_N);
+    this.pvMagL = new Float32Array(PV_HALF + 1);
+    this.pvMagR = new Float32Array(PV_HALF + 1);
+    this.pvMagM = new Float32Array(PV_HALF + 1);
+    this.pvAngL = new Float32Array(PV_HALF + 1);
+    this.pvAngR = new Float32Array(PV_HALF + 1);
+    this.pvPrevPhi = new Float32Array(PV_HALF + 1);
+    this.pvPrevSynPhi = new Float32Array(PV_HALF + 1);
+    this.pvSynDelta = new Float32Array(PV_HALF + 1);
+    this.pvPeakIdx = new Uint16Array(PV_HALF + 1);
+    this.pvRingL = new Float32Array(PV_RING);
+    this.pvRingR = new Float32Array(PV_RING);
+    this.pvWriteIdx = 0;
+    this.pvReadRingPos = 0;
+    this.pvAvail = 0;
+    this.pvSrcPos = 0;
+    this.pvPrevE = 0;
+    this.pvPrimed = false;
+    this.pvLastHa = PV_HS;
 
     // Speed-Adaptive Studio EQ chain
     this.eqHpf = new BiquadStereo();
@@ -299,6 +410,8 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
             }
           }
           this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
+          this.pvSrcPos += delta;
+          if (this.pvSrcPos < 0 || this.pvSrcPos >= newL.length - PV_N) this.resetPv(Math.max(0, this.readPos));
         } else {
           this.primed = false;
         }
@@ -310,6 +423,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
         this.wsolaRingIdx = WSOLA_H;
         for (const v of this.voices) v.active = false;
         this.lastTriggeredBlock = -100;
+        this.resetPv(0);
       }
 
       this.chL = newL;
@@ -317,11 +431,14 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
       this.sfxEnv = ana.sfxEnv;
       this.onset = ana.onset;
       this.envBlocks = ana.blocks;
+      this.clipRms = ana.clipRms;
+      this.clipPeak = ana.clipPeak;
       this.startSec = newStart;
       this.srcRate = newRate;
       if (typeof m.targetSec === 'number' && !this.primed) {
         this.readPos = Math.max(0, Math.min(newL.length - 8, (m.targetSec - newStart) * newRate));
         this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
+        this.resetPv(this.readPos);
         this.primed = true;
       }
       this.port.postMessage({ type: 'ready', frames: newL.length, startSec: newStart });
@@ -331,6 +448,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
       this.playing = false;
       this.ampGain = 0;
       for (const v of this.voices) v.active = false;
+      this.resetPv(0);
     } else if (m.type === 'config') {
       if (typeof m.speed === 'number') this.speed = Math.max(0.1, Math.min(2.0, m.speed));
       if (typeof m.mode === 'string') this.mode = m.mode;
@@ -349,6 +467,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
         this.wsolaNatNext = Math.round(tgt);
         this.lastTriggeredBlock = Math.floor(tgt / ENV_STEP);
         for (const v of this.voices) v.active = false;
+        this.resetPv(tgt);
         this.pllTrim = 1.0;
         this.primed = true;
       }
@@ -360,6 +479,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
           this.readPos = Math.max(0, Math.min(this.chL.length - 8, tgt));
           this.wsolaNatNext = Math.round(this.readPos);
           this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
+          this.resetPv(this.readPos);
           this.primed = true;
           this.pllTrim = 1.0;
         } else {
@@ -372,6 +492,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
             this.wsolaNatNext = Math.round(this.readPos);
             this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
             for (const v of this.voices) v.active = false;
+            this.resetPv(this.readPos);
             this.pllTrim = 1.0;
           } else if (Math.abs(errSec) > 0.030) {
             // Smooth inaudible rate-PLL (+/-1.2% max) — ZERO block-start pointer jumps!
@@ -390,24 +511,149 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
 )JS";
 
     static constexpr const char* kPart3 = R"JS(
+  resetPv(srcPos) {
+    this.pvRingL.fill(0);
+    this.pvRingR.fill(0);
+    this.pvPrevPhi.fill(0);
+    this.pvPrevSynPhi.fill(0);
+    this.pvWriteIdx = 0;
+    this.pvReadRingPos = 0;
+    this.pvAvail = 0;
+    this.pvSrcPos = Math.max(0, srcPos);
+    this.pvPrevE = 0;
+    this.pvPrimed = false;
+    this.pvLastHa = PV_HS;
+  }
+
+  cinemaPitchFactor() {
+    // Cap pitch shift at 0.50x..0.58x (-1 octave) so 0.25x & 0.10x keep full weighty game audio (never "breathing"!).
+    return 0.50 + 0.08 * Math.max(0, Math.min(1, (this.speed - 0.10) / 0.36));
+  }
+
+  // Laroche-Dolson Identity Phase-Locked Stereo Phase Vocoder hop (zero stereo image collapse!).
+  stepPvHop(pitchFactor) {
+    const chL = this.chL, chR = this.chR, len = chL.length;
+    const Ha = Math.max(16, PV_HS * (this.speed / pitchFactor));
+    this.pvLastHa = Ha;
+    const s0 = Math.max(0, Math.min(len - PV_N, Math.round(this.pvSrcPos)));
+    const reL = this.pvReL, imL = this.pvImL, reR = this.pvReR, imR = this.pvImR;
+    for (let i = 0; i < PV_N; i++) {
+      const w = PV_HANN[i];
+      reL[i] = chL[s0 + i] * w; imL[i] = 0.0;
+      reR[i] = chR[s0 + i] * w; imR[i] = 0.0;
+    }
+    fftRadix2(reL, imL, false);
+    fftRadix2(reR, imR, false);
+
+    const magL = this.pvMagL, magR = this.pvMagR, magM = this.pvMagM;
+    const angL = this.pvAngL, angR = this.pvAngR;
+    let curE = 0.0;
+    for (let k = 0; k <= PV_HALF; k++) {
+      const rl = reL[k], il = imL[k], rr = reR[k], ir = imR[k];
+      const ml = Math.hypot(rl, il);
+      const mr = Math.hypot(rr, ir);
+      magL[k] = ml; magR[k] = mr; magM[k] = ml + mr;
+      angL[k] = Math.atan2(il, rl);
+      angR[k] = Math.atan2(ir, rr);
+      if (k >= 2 && k <= 512) curE += ml * ml + mr * mr;
+    }
+
+    const isTransient = (!this.pvPrimed) || (this.pvPrevE > 1e-8 && curE > this.pvPrevE * 2.6);
+    const twoPi = 2.0 * PI;
+    const prevPhi = this.pvPrevPhi, prevSynPhi = this.pvPrevSynPhi;
+    const synDelta = this.pvSynDelta, peakIdx = this.pvPeakIdx;
+
+    // Identify spectral peaks & assign nearest peak to every bin (vertical phase coherence!).
+    let lastPeak = 0;
+    let peakCount = 0;
+    for (let k = 1; k < PV_HALF; k++) {
+      const isPk = (magM[k] >= magM[k - 1] && magM[k] >= magM[k + 1]);
+      if (isPk) {
+        const phi = (magL[k] >= magR[k]) ? angL[k] : angR[k];
+        const omega = (twoPi * k * Ha) / PV_N;
+        let dPhi = phi - prevPhi[k] - omega;
+        dPhi -= twoPi * Math.round(dPhi / twoPi);
+        const instFreq = (omega + dPhi) / Ha;
+        let synPhi = isTransient ? phi : (prevSynPhi[k] + instFreq * PV_HS);
+        synPhi -= twoPi * Math.round(synPhi / twoPi);
+        synDelta[k] = isTransient ? 0.0 : (synPhi - phi);
+        prevPhi[k] = phi;
+        prevSynPhi[k] = synPhi;
+        lastPeak = k;
+        peakCount++;
+      }
+      peakIdx[k] = lastPeak;
+    }
+    if (peakCount === 0) {
+      for (let k = 1; k < PV_HALF; k++) {
+        synDelta[k] = 0.0;
+        peakIdx[k] = k;
+      }
+    } else {
+      // Refine bins closer to the previous peak than the next peak
+      let nextPk = PV_HALF - 1;
+      for (let k = PV_HALF - 1; k >= 1; k--) {
+        if (peakIdx[k] === k) nextPk = k;
+        else if (peakIdx[k] === 0 || (Math.abs(nextPk - k) < Math.abs(k - peakIdx[k]))) peakIdx[k] = nextPk;
+      }
+    }
+
+    // Rotate L and R by the IDENTICAL phase delta so stereo imaging stays 100% locked!
+    for (let k = 1; k < PV_HALF; k++) {
+      const rot = synDelta[peakIdx[k]];
+      if (rot !== 0.0) {
+        const c = Math.cos(rot), s = Math.sin(rot);
+        const rl = reL[k], il = imL[k];
+        const nrl = rl * c - il * s, nil = rl * s + il * c;
+        reL[k] = nrl; imL[k] = nil;
+        reL[PV_N - k] = nrl; imL[PV_N - k] = -nil;
+
+        const rr = reR[k], ir = imR[k];
+        const nrr = rr * c - ir * s, nir = rr * s + ir * c;
+        reR[k] = nrr; imR[k] = nir;
+        reR[PV_N - k] = nrr; imR[PV_N - k] = -nir;
+      }
+    }
+
+    fftRadix2(reL, imL, true);
+    fftRadix2(reR, imR, true);
+
+    // Clear upcoming PV_HS tail region before overlap-adding so stale circular samples never echo!
+    const wIdx = this.pvWriteIdx;
+    const clearStart = (wIdx + PV_N) & PV_RING_MASK;
+    for (let i = 0; i < PV_HS; i++) {
+      const ci = (clearStart + i) & PV_RING_MASK;
+      this.pvRingL[ci] = 0.0;
+      this.pvRingR[ci] = 0.0;
+    }
+    const olaScale = 1.0 / 1.5; // Exact 75%-overlap Hann normalization (sum(w^2) = 1.5)
+    for (let i = 0; i < PV_N; i++) {
+      const wi = (wIdx + i) & PV_RING_MASK;
+      const w = PV_HANN[i] * olaScale;
+      this.pvRingL[wi] += reL[i] * w;
+      this.pvRingR[wi] += reR[i] * w;
+    }
+    this.pvWriteIdx = (wIdx + PV_HS) & PV_RING_MASK;
+    this.pvAvail += PV_HS;
+    this.pvSrcPos += Ha;
+    this.pvPrevE = curE;
+    this.pvPrimed = true;
+  }
+
   updateEq(zone) {
     const key = zone + '|' + this.speed.toFixed(2) + '|' + sampleRate;
     if (key === this.lastEqKey) return;
     this.lastEqKey = key;
-    if (zone === 'varispeed') {
-      const t = Math.max(0, Math.min(1, (0.70 - this.speed) / 0.60));
-      this.eqHpf.setHighPass(sampleRate, 45 + 23 * t, 0.7071);
-      this.eqMud.setPeaking(sampleRate, 240, 1.1, -(2.0 + 1.8 * t));
-      this.eqAir.setHighShelf(sampleRate, 2400, 2.0 + 1.8 * t);
-    } else if (zone === 'bullettime') {
-      const t = Math.max(0, Math.min(1, (0.42 - this.speed) / 0.32));
-      this.eqHpf.setHighPass(sampleRate, 62 + 12 * t, 0.7071);
-      this.eqMud.setPeaking(sampleRate, 235, 1.1, -(3.8 + 1.2 * t));
-      this.eqAir.setHighShelf(sampleRate, 2600, 3.2 + 1.0 * t);
+    // Clean 28 Hz subsonic guard ONLY — NEVER cuts pitched-down voices/gun body!
+    this.eqHpf.setHighPass(sampleRate, 28, 0.7071);
+    this.eqMud.setPeaking(sampleRate, 250, 1.0, 0);
+    if (zone === 'cinema' || zone === 'varispeed') {
+      // Warm presence/intelligibility bell (never boosts 10-16 kHz air/hiss/breath!)
+      this.eqAir.setPeaking(sampleRate, 1400, 0.70, 2.5);
+    } else if (zone === 'wsola' && this.speed < 0.98) {
+      this.eqAir.setPeaking(sampleRate, 1600, 0.80, 1.0);
     } else {
-      this.eqHpf.setHighPass(sampleRate, 32, 0.7071);
-      this.eqMud.setPeaking(sampleRate, 250, 1.0, 0);
-      this.eqAir.setHighShelf(sampleRate, 3000, this.speed < 0.98 ? 1.2 : 0);
+      this.eqAir.setPeaking(sampleRate, 1600, 0.80, 0);
     }
   }
 
@@ -419,7 +665,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     const frac = bFloat - b0;
     const env = this.sfxEnv[b0] * (1.0 - frac) + this.sfxEnv[b1] * frac;
     const slowAmt = Math.max(0, Math.min(1, (1.0 - this.speed) / 0.90));
-    const duckDb = -(5.0 + 13.0 * slowAmt); // Gentle optional emphasis: -8dB@0.75x, -12dB@0.5x, -15.8dB@0.25x, -18dB@0.1x
+    const duckDb = -(5.0 + 5.0 * slowAmt); // Tasteful optional emphasis: -6.4@0.75x, -7.8@0.5x, -9.2@0.25x, -10@0.1x
     const floorG = Math.pow(10.0, duckDb / 20.0);
     return floorG + (1.0 - floorG) * env;
   }
@@ -499,7 +745,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     }
     this.wsolaNatNext = picked + WSOLA_H;
     this.readPos += WSOLA_H * this.speed * this.pllTrim;
-    this.wsolaRingIdx = 0;
+    this.wsolaRingIdx = Math.max(0, this.wsolaRingIdx - WSOLA_H);
   }
 
   triggerVoice(srcSamplePos, pitchRate) {
@@ -519,11 +765,10 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
   activeZone() {
     if (this.mode === 'deep') return 'varispeed';
     if (this.mode === 'keep') return 'wsola';
-    // Auto Cinema speed-adaptive selection:
-    // Default (sfxFocus=false) keeps 100% of game sound intact via clean 8-tap Lanczos4 slow-mo.
+    // Auto Cinema speed-adaptive selection (Sony AAA golden rule: never drop pitch below 0.50x!):
     if (this.speed >= 0.70) return 'wsola';
-    if (this.speed >= 0.42 || !this.sfxFocus) return 'varispeed';
-    return 'bullettime';
+    if (this.speed >= 0.46) return 'varispeed';
+    return 'cinema';
   }
 
   renderSample(zone, srRatio, out) {
@@ -557,46 +802,23 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    // Zone C — Bullet-Time Polyphonic One-Shot Engine (0.10x .. 0.41x):
-    // Triggers each gunshot/impact ONCE at crisp 0.42x..0.48x Lanczos4 (ZERO robotic WSOLA echo!),
-    // blended over a clean smooth atmospheric bed.
-    const pitchRate = (0.42 + 0.12 * Math.max(0, Math.min(1, (this.speed - 0.10) / 0.32))) * srRatio;
-    const curBlock = Math.floor(this.readPos / ENV_STEP);
-    if (this.onset && curBlock > this.lastTriggeredBlock && curBlock < this.envBlocks) {
-      const scanLo = Math.max(0, this.lastTriggeredBlock + 1);
-      for (let b = scanLo; b <= curBlock; b++) {
-        if (this.onset[b]) {
-          this.triggerVoice(b * ENV_STEP, pitchRate);
-        }
-      }
-      this.lastTriggeredBlock = curBlock;
+    // Zone C — Pitch-Capped Hybrid Cinema (0.10x..0.45x):
+    // Stereo Phase-Locked Vocoder stretches time while capping pitch at 0.50x..0.58x so full
+    // game audio (footsteps, voices, gun body, ambience) stays rich, crisp & intelligible!
+    const pitch = this.cinemaPitchFactor();
+    while (this.pvAvail < 128) {
+      if (this.pvSrcPos >= len - PV_N) { out[0] = 0; out[1] = 0; return false; }
+      this.stepPvHop(pitch);
     }
-
-    let mixL = 0.0, mixR = 0.0;
-    let voiceEnergy = 0.0;
-    for (const v of this.voices) {
-      if (!v.active) continue;
-      if (v.pos >= len - 6 || v.age >= v.maxAge) { v.active = false; continue; }
-      sampleSincStereo(chL, chR, len, v.pos, v.rate, this.tmpB);
-      // 3 ms cosine fade-in + silky exponential tail fade-out (ZERO clicks, ZERO abrupt cutoff!)
-      const fadeInSamples = 144.0;
-      const envIn = v.age < fadeInSamples ? 0.5 * (1.0 - Math.cos(PI * v.age / fadeInSamples)) : 1.0;
-      const envOut = Math.exp(-3.6 * (v.age / v.maxAge));
-      const w = envIn * envOut;
-      mixL += this.tmpB[0] * w;
-      mixR += this.tmpB[1] * w;
-      voiceEnergy += w;
-      v.pos += v.rate;
-      v.age++;
-    }
-
-    // Smooth atmospheric low-end bed (automatically ducked under active crisp one-shot voices & ambient floor)
-    sampleSincStereo(chL, chR, len, this.readPos, step, this.tmpA);
-    const bedSfx = this.getSfxGain(this.readPos);
-    const bedWeight = (this.sfxFocus ? 0.55 : 0.78) / (1.0 + voiceEnergy * 1.4);
-    out[0] = mixL + this.tmpA[0] * bedSfx * bedWeight;
-    out[1] = mixR + this.tmpA[1] * bedSfx * bedWeight;
-    this.readPos += step;
+    const stepOut = pitch * srRatio * this.pllTrim;
+    sampleSincRingStereo(this.pvRingL, this.pvRingR, this.pvReadRingPos, stepOut, this.tmpA);
+    const g = this.getSfxGain(Math.max(0, this.pvSrcPos - (this.pvAvail / PV_HS) * this.pvLastHa));
+    out[0] = this.tmpA[0] * g;
+    out[1] = this.tmpA[1] * g;
+    this.pvReadRingPos += stepOut;
+    if (this.pvReadRingPos >= PV_RING) this.pvReadRingPos -= PV_RING;
+    this.pvAvail = Math.max(0, this.pvAvail - stepOut);
+    this.readPos = Math.max(0, Math.min(len - 8, this.pvSrcPos - (this.pvAvail / PV_HS) * this.pvLastHa));
     return true;
   }
 )JS";
@@ -625,16 +847,22 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
       this.wsolaTailR.fill(0);
       this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
       for (const v of this.voices) v.active = false;
+      this.resetPv(this.readPos);
     }
     this.lastZone = zone;
     this.updateEq(zone);
     const srRatio = this.srcRate / sampleRate;
     const rampStep = 1.0 / (0.012 * sampleRate); // 12 ms click-free play/pause/EOF ramp
     const targetVol = this.muted ? 0.0 : this.volume;
+    const effPitch = (zone === 'cinema') ? this.cinemaPitchFactor() : (zone === 'varispeed' ? Math.max(0.25, this.speed) : 1.0);
+    const fletcher = (zone === 'cinema' || zone === 'varispeed') ? Math.min(1.45, Math.pow(effPitch, -0.42)) : (zone === 'wsola' ? 1.11 : 1.0);
+    const quietMakeup = (this.clipRms > 0.001 && this.clipRms < 0.08)
+      ? Math.min(2.8, Math.max(1.0, 0.10 / this.clipRms), 0.82 / Math.max(this.clipPeak, 0.01))
+      : 1.0;
 
     for (let i = 0; i < count; i++) {
       this.volSmooth += (targetVol - this.volSmooth) * 0.004;
-      const nearEnd = this.readPos >= (this.chL.length - (zone === 'wsola' ? WSOLA_W + 256 : 512));
+      const nearEnd = this.readPos >= (this.chL.length - (zone === 'wsola' ? WSOLA_W + 256 : (zone === 'cinema' ? PV_N + 64 : 512)));
       const wantActive = this.playing && !nearEnd;
 
       if (wantActive && this.ampGain < 1.0) this.ampGain = Math.min(1.0, this.ampGain + rampStep);
@@ -660,12 +888,12 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
         this.xfadeRem--;
       }
 
-      // Apply Speed-Adaptive Studio EQ (HPF -> De-Mud -> Gun-Crack Clarity Shelf)
+      // Apply Speed-Adaptive Studio EQ (28 Hz subsonic guard + warm 1.4 kHz presence bell)
       this.eqHpf.process(this.tmpEq[0], this.tmpEq[1], this.tmpEq);
       this.eqMud.process(this.tmpEq[0], this.tmpEq[1], this.tmpEq);
       this.eqAir.process(this.tmpEq[0], this.tmpEq[1], this.tmpEq);
 
-      const gTot = this.ampGain * this.volSmooth;
+      const gTot = this.ampGain * this.volSmooth * fletcher * quietMakeup;
       outL[i] = softClip(this.tmpEq[0] * gTot);
       outR[i] = softClip(this.tmpEq[1] * gTot);
     }
@@ -673,10 +901,11 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
   }
 
   runQaSelfTest(testSpeed) {
-    // 1. Measure loaded clip RMS + max sample-to-sample derivative (click check) at 0.50x Varispeed
+    // 1. Measure loaded clip RMS + click check at 0.50x (varispeed) AND 0.10x (Hybrid Cinema PV+Lanczos4)
     const savedState = {
       chL: this.chL, chR: this.chR, sfxEnv: this.sfxEnv, onset: this.onset,
       envBlocks: this.envBlocks, srcRate: this.srcRate,
+      clipRms: this.clipRms, clipPeak: this.clipPeak,
       speed: this.speed, mode: this.mode, sfxFocus: this.sfxFocus,
       playing: this.playing, muted: this.muted, volume: this.volume, volSmooth: this.volSmooth,
       readPos: this.readPos, primed: this.primed, ampGain: this.ampGain,
@@ -684,7 +913,7 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
       lastTriggeredBlock: this.lastTriggeredBlock
     };
     const outL = new Float32Array(128), outR = new Float32Array(128);
-    let realRms = 0, realMaxDiff = 0, realPeak = 0;
+    let realRms = 0, pvRms010 = 0, realMaxDiff = 0, realPeak = 0;
     if (this.chL && this.chL.length > 48000) {
       this.speed = 0.50; this.mode = 'auto'; this.sfxFocus = false;
       this.playing = true; this.muted = false; this.volume = 1.0; this.volSmooth = 1.0;
@@ -704,20 +933,36 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
         }
       }
       realRms = Math.sqrt(sq / Math.max(1, n));
+
+      // Verify 0.10x Pitch-Capped Hybrid Cinema (PV+Lanczos4) preserves full loud game audio with zero clicks!
+      this.speed = 0.10; this.mode = 'auto'; this.sfxFocus = false;
+      this.readPos = 4800; this.lastZone = 'cinema'; this.resetPv(4800);
+      this.eqHpf.reset(); this.eqMud.reset(); this.eqAir.reset(); this.lastEqKey = '';
+      let pvSq = 0, pvN = 0;
+      for (let b = 0; b < 32; b++) {
+        this.process([], [[outL, outR]]);
+        for (let i = 0; i < 128; i++) {
+          const v = outL[i];
+          pvSq += v * v; pvN++;
+          if (Math.abs(v) > realPeak) realPeak = Math.abs(v);
+          if (pvN > 1) { const d = Math.abs(v - prevL); if (d > realMaxDiff) realMaxDiff = d; }
+          prevL = v;
+        }
+      }
+      pvRms010 = Math.sqrt(pvSq / Math.max(1, pvN));
     }
 
-    // 2. Synthetic Sony Sound Engineer Gunshot-Over-Ambient Isolation + Bullet-Time Zero-Echo Verification
+    // 2. Synthetic Sony Sound Engineer Gunshot-Over-Ambient Verification at 0.25x Cinema + optional SFX Focus
     const synLen = 48000 * 3;
     const synL = new Float32Array(synLen), synR = new Float32Array(synLen);
     let rng = 0x13572468;
     for (let i = 0; i < synLen; i++) {
       rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
-      const noise = ((rng >>> 8) / 16777216.0 - 0.5) * 0.08; // steady ambient wind/chatter bed
+      const noise = ((rng >>> 8) / 16777216.0 - 0.5) * 0.08;
       const drone = 0.03 * Math.sin((2.0 * PI * 180.0 * i) / 48000.0);
       synL[i] = noise + drone;
       synR[i] = noise * 0.9 + drone;
     }
-    // Inject ONE sharp gunshot transient at t = 1.20 s (sample 57600)
     const shotStart = 57600;
     for (let k = 0; k < 4800; k++) {
       const env = Math.exp(-k / 950.0);
@@ -733,19 +978,17 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     let onsetCount = 0;
     for (let b = 0; b < synAna.blocks; b++) if (synAna.onset[b]) onsetCount++;
 
-    // Run real Bullet-Time SFX Focus renderer across ambient region vs gunshot region at testSpeed (0.25x)!
     this.chL = synL; this.chR = synR; this.sfxEnv = synAna.sfxEnv; this.onset = synAna.onset;
     this.envBlocks = synAna.blocks; this.srcRate = 48000;
+    this.clipRms = synAna.clipRms; this.clipPeak = synAna.clipPeak;
     this.speed = testSpeed; this.mode = 'auto'; this.sfxFocus = true;
     this.playing = true; this.muted = false; this.volume = 1.0; this.volSmooth = 1.0;
     this.ampGain = 1.0; this.primed = true; this.xfadeRem = 0; this.pllTrim = 1.0;
-    this.lastZone = 'bullettime';
-    for (const v of this.voices) v.active = false;
+    this.lastZone = 'cinema';
     this.eqHpf.reset(); this.eqMud.reset(); this.eqAir.reset(); this.lastEqKey = '';
 
     // Ambient region (t = 0.40s)
-    this.readPos = 19200;
-    this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
+    this.resetPv(19200);
     let ambSq = 0, ambN = 0;
     for (let b = 0; b < 48; b++) {
       this.process([], [[outL, outR]]);
@@ -753,10 +996,8 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     }
     const ambOutRms = Math.sqrt(ambSq / Math.max(1, ambN));
 
-    // Gunshot region (just before t = 1.20s -> triggers 1 crisp one-shot voice!)
-    this.readPos = shotStart - 256;
-    this.lastTriggeredBlock = Math.floor(this.readPos / ENV_STEP);
-    for (const v of this.voices) v.active = false;
+    // Gunshot region (t = 1.20s)
+    this.resetPv(shotStart - 256);
     let shotSq = 0, shotN = 0, shotPeak = 0;
     for (let b = 0; b < 64; b++) {
       this.process([], [[outL, outR]]);
@@ -772,16 +1013,19 @@ class ZeroCapSlowMoProcessor extends AudioWorkletProcessor {
     // Restore full state cleanly
     this.chL = savedState.chL; this.chR = savedState.chR; this.sfxEnv = savedState.sfxEnv;
     this.onset = savedState.onset; this.envBlocks = savedState.envBlocks; this.srcRate = savedState.srcRate;
+    this.clipRms = savedState.clipRms; this.clipPeak = savedState.clipPeak;
     this.speed = savedState.speed; this.mode = savedState.mode; this.sfxFocus = savedState.sfxFocus;
     this.playing = savedState.playing; this.muted = savedState.muted; this.volume = savedState.volume;
     this.volSmooth = savedState.volSmooth; this.readPos = savedState.readPos; this.primed = savedState.primed;
     this.ampGain = savedState.ampGain; this.xfadeRem = savedState.xfadeRem; this.pllTrim = savedState.pllTrim;
     this.lastZone = savedState.lastZone; this.lastTriggeredBlock = savedState.lastTriggeredBlock;
+    this.resetPv(this.readPos);
     for (const v of this.voices) v.active = false;
     this.eqHpf.reset(); this.eqMud.reset(); this.eqAir.reset(); this.lastEqKey = '';
 
     return {
       realRms: Number(realRms.toFixed(4)),
+      pvRms010: Number(pvRms010.toFixed(4)),
       realPeak: Number(Math.max(realPeak, shotPeak).toFixed(4)),
       realMaxDiff: Number(realMaxDiff.toFixed(4)),
       avgAmbEnv: Number(avgAmbEnv.toFixed(4)),

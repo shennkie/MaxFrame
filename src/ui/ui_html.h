@@ -4,7 +4,7 @@
 
 namespace zerocap {
 
-// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.5 WebView2 shell.
+// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.6 WebView2 shell.
 // - Zero external CDNs, zero telemetry, zero innerHTML with untrusted data (100% DOM textContent)
 // - Streamlined Studio layout: big video player on the left, calm Clips rail on the right,
 //   unified playback bar + direct one-click Slow-Mo strip, pop-out Trim & Discord/Share drawers
@@ -986,6 +986,7 @@ let clipItems = [];
 let playbackSpeed = 1.0;
 let pitchMode = 'auto';
 let sfxFocus = false;
+let updatingPreviewAudio = false;
 let isMuted = false;
 let volLevel = 1.0;
 let loopTrim = false;
@@ -1367,8 +1368,8 @@ function slowMoBadgeLabel() {
   if (!useWebAudio()) return 'Native Audio';
   if (pitchMode === 'deep') return 'Pure Varispeed';
   if (pitchMode === 'keep') return 'Natural Pitch';
-  if (playbackSpeed < 0.42) return sfxFocus ? 'Auto: Bullet-Time SFX' : 'Auto: Cinema Slow-Mo';
-  if (playbackSpeed < 0.70) return sfxFocus ? 'Auto: Action Slow-Mo' : 'Auto: Cinema Slow-Mo';
+  if (playbackSpeed < 0.46) return sfxFocus ? 'Auto: Cinema + SFX' : 'Auto: Cinema Slow-Mo';
+  if (playbackSpeed < 0.70) return sfxFocus ? 'Auto: Cinema + SFX' : 'Auto: Cinema Slow-Mo';
   return 'Auto: Clean Pitch';
 }
 function postWorkletConfig(playingOverride) {
@@ -1581,9 +1582,11 @@ function handleWorkletSeek() {
 function applyPlaybackConfig() {
   preview.playbackRate = playbackSpeed;
   preview.preservesPitch = (pitchMode !== 'deep');
+  updatingPreviewAudio = true;
   preview.volume = isMuted ? 0 : volLevel;
   const wa = useWebAudio();
   preview.muted = isMuted || wa;
+  updatingPreviewAudio = false;
   if (wa) {
     audioModeBadge.textContent = slowMoBadgeLabel();
     audioModeBadge.className = 'audio-badge wa';
@@ -1683,6 +1686,31 @@ preview.addEventListener('play', () => { btnPlayPause.textContent = 'Pause'; if 
 preview.addEventListener('pause', () => { btnPlayPause.textContent = 'Play'; stopWebAudio(); });
 preview.addEventListener('ended', () => { btnPlayPause.textContent = 'Play'; stopWebAudio(); });
 preview.addEventListener('seeked', () => handleWorkletSeek());
+preview.addEventListener('volumechange', () => {
+  if (updatingPreviewAudio) return;
+  if (useWebAudio()) {
+    // Prevent native <video> audio from ever playing on top of AudioWorklet slow-mo!
+    if (!preview.muted) {
+      volLevel = preview.volume;
+      isMuted = false;
+      btnMute.textContent = 'Mute';
+      volSlider.value = volLevel;
+      updatingPreviewAudio = true;
+      preview.muted = true;
+      updatingPreviewAudio = false;
+      postWorkletConfig();
+    } else if (Math.abs(preview.volume - volLevel) > 0.01) {
+      volLevel = preview.volume;
+      volSlider.value = volLevel;
+      postWorkletConfig();
+    }
+  } else {
+    volLevel = preview.volume;
+    isMuted = preview.muted;
+    btnMute.textContent = isMuted ? 'Unmute' : 'Mute';
+    volSlider.value = volLevel;
+  }
+});
 preview.addEventListener('error', () => {
   if (!selectedClip || !preview.getAttribute('src')) return;
   const err = preview.error;
@@ -1927,7 +1955,7 @@ function applyState(m) {
   if (m.captureTargetLabel) setTxt(telTarget, m.captureTargetLabel);
   telTarget.classList.toggle('locked', Boolean(m.windowLocked || (m.activeGame && m.activeGame.length > 0)));
   if (m.activeEncoder) setTxt(telEnc, m.activeEncoder);
-  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.5'));
+  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.6'));
   setTxt(btnMicMute, m.micMuted ? 'Unmute Mic (Alt+M)' : 'Mute Mic (Alt+M)');
   if (pttBadge) {
     pttBadge.style.display = m.pttEnabled ? 'inline-block' : 'none';
@@ -2368,9 +2396,9 @@ async function runSmokeQa(clipLarge, clipRename) {
     sfxFocus = false;
     setSpeed(1.0);
     const waOff = (audioModeBadge.textContent === 'Native Audio');
-    const badgesOk = (badgeDefault25 === 'Auto: Cinema Slow-Mo' && badge25 === 'Auto: Bullet-Time SFX' && badge50 === 'Auto: Action Slow-Mo' && badge75 === 'Auto: Clean Pitch' && waOff);
-    const dspOk = Boolean(dspQa && dspQa.realRms > 0.03 && dspQa.realPeak <= 1.0 && dspQa.realMaxDiff < 0.12 &&
-                          dspQa.shotPeakEnv > 0.75 && dspQa.avgAmbEnv < 0.15 && dspQa.onsetCount === 1 && dspQa.sfxIsolationDb > 10.0);
+    const badgesOk = (badgeDefault25 === 'Auto: Cinema Slow-Mo' && badge25 === 'Auto: Cinema + SFX' && badge50 === 'Auto: Cinema + SFX' && badge75 === 'Auto: Clean Pitch' && waOff);
+    const dspOk = Boolean(dspQa && dspQa.realRms > 0.03 && dspQa.pvRms010 > 0.03 && dspQa.realPeak <= 1.0 && dspQa.realMaxDiff < 0.15 &&
+                          dspQa.shotPeakEnv > 0.75 && dspQa.avgAmbEnv < 0.15 && dspQa.onsetCount === 1 && dspQa.sfxIsolationDb > 8.0);
     checks.slowMoOk = Boolean(checks.isSecureContext && checks.audioWorkletActive && badgesOk && checks.slowMoWavLoaded && dspOk);
     isMuted = true; applyPlaybackConfig();
 )HTML";

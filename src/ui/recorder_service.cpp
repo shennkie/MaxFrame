@@ -2863,11 +2863,19 @@ bool RecorderService::ExtractClipAudioWav(
         PROPVARIANT var{};
         var.vt = VT_I8;
         var.hVal.QuadPart = std::max<int64_t>(0, targetStart100ns - 1000000LL); // 100ms preroll for AAC priming
-        reader->SetCurrentPosition(GUID_NULL, var);
+        HRESULT hrSeek = reader->SetCurrentPosition(GUID_NULL, var);
         PropVariantClear(&var);
+        if (FAILED(hrSeek) && clampedStart > 60.0) {
+            PROPVARIANT var2{};
+            var2.vt = VT_I8;
+            var2.hVal.QuadPart = targetStart100ns;
+            hrSeek = reader->SetCurrentPosition(GUID_NULL, var2);
+            PropVariantClear(&var2);
+            if (FAILED(hrSeek)) return false;
+        }
     }
 
-    const uint32_t outRate = curRate; // Preserve exact verified sample rate in WAV header!
+    uint32_t outRate = curRate; // Preserve exact verified sample rate in WAV header!
     const size_t maxOutFrames = static_cast<size_t>(std::ceil(clampedDur * outRate));
     std::vector<uint8_t> wav;
     wav.reserve(std::min<size_t>(maxOutFrames * kOutBlockAlign + 44, 20ULL * 1024ULL * 1024ULL));
@@ -2887,6 +2895,7 @@ bool RecorderService::ExtractClipAudioWav(
         if (FAILED(hr) || (streamFlags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
         if (streamFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
             if (!refreshActualMediaType()) break;
+            if (!gotStart && writtenFrames == 0) outRate = curRate;
         }
         if (!sample) continue;
 

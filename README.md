@@ -6,7 +6,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 
 ---
 
-## Highlights (v0.7.5)
+## Highlights (v0.7.6)
 
 - **Zero In-Game Latency & 100% Anti-Cheat Safe**
   - Zero DLL injection, zero API hooking, zero kernel drivers (safe for Easy Anti-Cheat, Riot Vanguard, BattlEye, FACEIT).
@@ -18,8 +18,8 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
   - Optional **Single Circular SSD Ring File** (`FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_SEQUENTIAL_SCAN`, ~2 s / 4 MiB sequential `IoPriorityVeryLow` writes, `< 10 MiB` ring RAM, zero NTFS create/delete churn) for low-RAM systems or ultra-long buffers.
 - **Real-Time AudioWorklet Slow-Motion Studio & Gunshot/SFX Focus**
   - Dedicated Chromium audio-thread **`AudioWorklet`** streaming 48 kHz IEEE Float32 Stereo WAV windows.
-  - **Auto Cinema** speed-adaptive DSP: True-Stereo Transient-Locked WSOLA (`0.70×–2.00×`), 8-Tap Lanczos4 Windowed-Sinc + Studio EQ (`0.42×–0.69×`), and a 4-Voice Polyphonic One-Shot Bullet-Time SFX Engine (`0.10×–0.41×`).
-  - **Look-Ahead Zero-Phase Gunshot / SFX Focus** isolates sharp gunshots and impacts while smoothly suppressing ambient wind/drone by `-10` to `-32 dB`.
+  - **Auto Cinema** speed-adaptive DSP: True-Stereo Transient-Locked WSOLA (`0.70×–2.00×`), 8-Tap Lanczos4 Windowed-Sinc (`0.46×–0.69×`), and a **Pitch-Capped Stereo Phase-Locked Vocoder** (`0.10×–0.45×`, pitch capped at `0.50×–0.58×` with 28 Hz subsonic guard, +2.5 dB @ 1.4 kHz presence bell, and quiet-clip auto-makeup).
+  - **Unity ITU-R BS.775 Surround Downmix** fixes `-8.65 dB` game-audio attenuation on 7.1 headsets (SteelSeries Sonar / Razer / Logitech) + optional relative-threshold **SFX Focus** (`-5 to -10 dB`).
 - **Streamlined Clip Studio & Smart Discord/Social GPU Export**
   - Big video stage on the left, **Your Clips** rail on the right, prominent Play button + direct one-click Slow-Mo strip (`0.1×–2×`), draggable visual In/Out timeline with amber highlight chapter pins, Smart-Cut frame-accurate trimming, and **100% of NVENC Pro & WASAPI Mic DSP settings** preserved cleanly under Settings.
   - **Upfront Discord Feasibility Guard** validates clip/trim duration against target size (`8 / 10 / 25 / 50 / 100 MB`) before encoding, with one-click **Auto-Select 45s** range selection and `Pass X/3` progress.
@@ -53,7 +53,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-.\packaging\build_portable.ps1 -Version 0.7.5
+.\packaging\build_portable.ps1 -Version 0.7.6
 ```
 
 ### Automated Verification Suites
@@ -70,4 +70,4 @@ cmake --build build --parallel
 
 Place an empty `portable.flag` file beside `MaxFrame.exe` to store all settings in `.\Data`, clips in `.\Clips`, and temporary SSD replay cache segments in `.\Data\ReplayCache`.
 
-> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.5.
+> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.6.

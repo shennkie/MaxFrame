@@ -52,9 +52,9 @@ StereoFloat DownmixFrame(const void* inputData, size_t frameIdx, uint32_t channe
         return {ReadSampleAsFloat(inputData, base, fmt), ReadSampleAsFloat(inputData, base + 1, fmt)};
     }
 
-    // Channel-mask aware ITU-R BS.775 downmix preserving 7.1 SL/SR and 4.0 quad BL/BR!
+    // Channel-mask aware ITU-R BS.775 unity front-channel downmix preserving 7.1 SL/SR and 4.0 quad BL/BR!
+    // Uses unity gain (never L1-dividing 7.1 by 2.7071 = -8.65 dB!) and relies on C1 softCeil(0.92) for peak safety.
     float l = 0.0f, r = 0.0f;
-    float normL = 0.0f, normR = 0.0f;
 
     if (mask != 0) {
         uint32_t ch = 0;
@@ -63,11 +63,11 @@ StereoFloat DownmixFrame(const void* inputData, size_t frameIdx, uint32_t channe
             if ((mask & flag) == 0) continue;
             const float s = ReadSampleAsFloat(inputData, base + ch, fmt);
             ++ch;
-            if (flag == kSpkFL) { l += s; normL += 1.0f; }
-            else if (flag == kSpkFR) { r += s; normR += 1.0f; }
-            else if (flag == kSpkFC) { l += s * 0.7071f; r += s * 0.7071f; normL += 0.7071f; normR += 0.7071f; }
-            else if (flag == kSpkBL || flag == kSpkSL) { l += s * 0.5f; normL += 0.5f; }
-            else if (flag == kSpkBR || flag == kSpkSR) { r += s * 0.5f; normR += 0.5f; }
+            if (flag == kSpkFL) { l += s; }
+            else if (flag == kSpkFR) { r += s; }
+            else if (flag == kSpkFC) { l += s * 0.7071f; r += s * 0.7071f; }
+            else if (flag == kSpkBL || flag == kSpkSL) { l += s * 0.5f; }
+            else if (flag == kSpkBR || flag == kSpkSR) { r += s * 0.5f; }
             else if (flag == kSpkLFE) { /* drop LFE per ITU-R BS.775 */ }
         }
     } else {
@@ -76,7 +76,6 @@ StereoFloat DownmixFrame(const void* inputData, size_t frameIdx, uint32_t channe
             // Quad: FL, FR, BL, BR
             l = ReadSampleAsFloat(inputData, base + 0, fmt) + 0.5f * ReadSampleAsFloat(inputData, base + 2, fmt);
             r = ReadSampleAsFloat(inputData, base + 1, fmt) + 0.5f * ReadSampleAsFloat(inputData, base + 3, fmt);
-            normL = normR = 1.5f;
         } else {
             // 5.1 / 7.1: FL, FR, FC, LFE, BL, BR [, SL, SR]
             const float fl = ReadSampleAsFloat(inputData, base + 0, fmt);
@@ -88,19 +87,16 @@ StereoFloat DownmixFrame(const void* inputData, size_t frameIdx, uint32_t channe
             const float sr = (channels > 7) ? ReadSampleAsFloat(inputData, base + 7, fmt) : 0.0f;
             l = fl + 0.7071f * fc + 0.5f * bl + 0.5f * sl;
             r = fr + 0.7071f * fc + 0.5f * br + 0.5f * sr;
-            normL = normR = 1.0f + 0.7071f + ((channels > 4) ? 0.5f : 0.0f) + ((channels > 6) ? 0.5f : 0.0f);
         }
     }
 
-    // Safe ITU-R BS.775 normalization with C1 soft-knee ceiling (zero +2.85 dBFS hard clipping!).
-    const float invNormL = (normL > 1.0f) ? (1.0f / std::max(1.0f, normL)) : 1.0f;
-    const float invNormR = (normR > 1.0f) ? (1.0f / std::max(1.0f, normR)) : 1.0f;
+    // Unity front-channel gain with C1-continuous soft-knee ceiling (matches OBS/broadcast ITU-R BS.775 downmix).
     auto softCeil = [](float x) -> float {
         const float a = std::fabs(x);
         if (a <= 0.92f) return x;
         return ((x >= 0.0f) ? 1.0f : -1.0f) * (0.92f + 0.08f * std::tanh((a - 0.92f) / 0.08f));
     };
-    return {softCeil(l * invNormL), softCeil(r * invNormR)};
+    return {softCeil(l), softCeil(r)};
 }
 
 } // namespace
