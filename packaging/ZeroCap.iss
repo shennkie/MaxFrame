@@ -1,8 +1,8 @@
-; MaxFrame Lightweight Installer (Inno Setup 6) — Pure NVIDIA v0.7.3
+; MaxFrame Lightweight Installer (Inno Setup 6) — Pure NVIDIA v0.7.4
 ; Zero telemetry, zero forced autostart, clean uninstaller.
 
 #ifndef MyAppVersion
-#define MyAppVersion "0.7.3"
+#define MyAppVersion "0.7.4"
 #endif
 
 #define MyAppName "MaxFrame"

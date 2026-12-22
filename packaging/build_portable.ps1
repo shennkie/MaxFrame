@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.7.3",
+    [string]$Version = "0.7.4",
     [string]$BuildDir = "$PSScriptRoot\..\build",
     [string]$DistDir  = "$PSScriptRoot\..\dist"
 )
@@ -42,8 +42,10 @@ Usage:
 - Launch MaxFrame.exe --minimized to start straight in the system tray.
 - Advanced CLI / benchmark / QA utility is located in .\tools\maxframe_cli.exe.
 
-Key Features (v0.7.3 Ultra-Low-RAM SSD Replay & Dynamic NVENC Bitstream Ring):
-- Massive SSD Replay RAM Reduction (Matches/Beats NVIDIA App): replaced hardcoded 64x ~8 MB pinned NVENC bitstream ring (~538 MB on RTX 50-series) with a dynamically sized ring (4 slots for Pure ASIC 1-Pass, scaling up for Lookahead/B-Frames/TF), slimmed the VideoProcessor default surface pool from 8 to 4, tightened SSD Disk Cache staging (2s / 4 MiB flush, 8 MiB pending cap, 2-6 MiB scratch), and added WebView2 LOW memory target + AudioWorklet cache release + working-set trimming on minimize/close/stop.
+Key Features (v0.7.4 Zero-Disk-Churn Circular SSD Ring & Coalesced MP4 I/O):
+- Single Rolling Circular SSD Temp Ring File: replaced per-GOP .zcseg file create/close/delete churn (NTFS MFT + Windows Defender re-scanning) with one persistent circular zc_ring file opened with FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_SEQUENTIAL_SCAN — keeping hot replay buffers in zero-wear OS Standby Cache (0% Task Manager Disk% on typical gaming sessions) with collision-free wrap-around and automatic crash-safe deletion.
+- Coalesced Manual-Recording MP4 Writes: MuxerFmp4 now coalesces each fragment's header + video + audio payloads into one sequential write at background I/O priority (save batch mode stays full speed), uses FILE_FLAG_SEQUENTIAL_SCAN, and throttles NVMe FlushFileBuffers barriers to every 8th fragment (~16s) while keeping initial header + Finalize() flushes intact.
+- Ultra-Low-RAM SSD Replay (<200 MB Active): dynamic NVENC bitstream ring (4 slots for Pure ASIC 1-Pass, scaling up for Lookahead/B-Frames/TF), VideoProcessor poolSize=4, 2s/4 MiB SSD staging, WebView2 LOW memory target + working-set trim on minimize/close/stop.
 - Isolated System Audio Loopback + Output Device Picker (fixes SteelSeries Sonar virtual mic render-endpoint bleed), Record Microphone & Start with Windows Default ON, Silent Tray Startup Alert (zero screen overlays), In-App PTT Indicator, Game-Only Instant Replay (Default) + Desktop Capture Toggle, MaxFrame Brand & Icon Suite, Streamlined Studio UX, Upfront Discord Feasibility Guard, Real-Time AudioWorklet Slow-Mo SFX Engine, Zero-Wear RAM Ring Buffer (default) + Optional SSD Disk Cache, OBS-Class Hybrid MP4, VRR/G-SYNC VFR, FLAC Lossless, and 256-pt STFT Mic Denoiser.
 - Includes BUILD_REPLICA_PROMPT.txt: complete AI architecture prompt to rebuild an exact replica of MaxFrame v$cleanVer.
 

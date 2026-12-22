@@ -87,12 +87,11 @@ bool EnsureDirectoryTree(const std::wstring& dir) {
     return !ec && std::filesystem::is_directory(dir, ec);
 }
 
-std::wstring MakeSegmentPath(const std::wstring& dir, uint64_t gen, uint64_t seq) {
+std::wstring MakeRingPath(const std::wstring& dir, uint64_t gen) {
     wchar_t name[96];
-    std::swprintf(name, 96, L"zc_seg_%lu_%llu_%08llu.zcseg",
+    std::swprintf(name, 96, L"zc_ring_%lu_%llu.zcring",
                   static_cast<unsigned long>(GetCurrentProcessId()),
-                  static_cast<unsigned long long>(gen),
-                  static_cast<unsigned long long>(seq));
+                  static_cast<unsigned long long>(gen));
     if (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
         return dir + name;
     }
@@ -101,9 +100,143 @@ std::wstring MakeSegmentPath(const std::wstring& dir, uint64_t gen, uint64_t seq
 
 } // namespace
 
-struct RingBuffer::DiskSegment {
-    uint64_t seq = 0;
+// Single rolling circular temp file backed by FILE_ATTRIBUTE_TEMPORARY + FILE_FLAG_DELETE_ON_CLOSE.
+// Zero NTFS create/delete churn and Windows Defender re-scanning per GOP; Windows Cache Manager
+// keeps hot writes in free/standby OS RAM and only spills to SSD NAND when games need RAM.
+struct RingBuffer::RingFile {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    uint64_t generation = 0;
     std::wstring path;
+
+    // stateMutex is strictly leaf-level (never blocks on I/O, never acquires RingBuffer::m_mutex).
+    std::mutex stateMutex;
+    std::mutex ioMutex;
+
+    struct LiveSpan {
+        uint64_t id = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+    std::vector<LiveSpan> liveSpans;
+    uint64_t nextSpanId = 1;
+    uint64_t liveBytes = 0;
+    uint64_t writeHead = 0;
+
+    static std::shared_ptr<RingFile> Open(const std::wstring& filePath, uint64_t gen) {
+        HANDLE h = CreateFileW(
+            filePath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return nullptr;
+        }
+        auto rf = std::make_shared<RingFile>();
+        rf->hFile = h;
+        rf->generation = gen;
+        rf->path = filePath;
+        return rf;
+    }
+
+    ~RingFile() {
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+            hFile = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    bool AllocateSpan(uint64_t size, uint64_t softLimitBytes, uint64_t& outSpanId, uint64_t& outOffset) {
+        if (size == 0) return false;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        auto overlaps = [&](uint64_t off, uint64_t sz) -> bool {
+            for (const auto& s : liveSpans) {
+                if (off < (s.offset + s.size) && s.offset < (off + sz)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (liveSpans.empty()) {
+            writeHead = 0;
+        }
+        uint64_t maxLiveEnd = 0;
+        for (const auto& s : liveSpans) {
+            const uint64_t end = s.offset + s.size;
+            if (end > maxLiveEnd) maxLiveEnd = end;
+        }
+        const uint64_t wrapTarget = std::min<uint64_t>(
+            softLimitBytes,
+            std::max<uint64_t>(32ULL * 1024ULL * 1024ULL, liveBytes + liveBytes / 2 + 16ULL * 1024ULL * 1024ULL));
+        if (writeHead >= wrapTarget && !overlaps(0, size)) {
+            writeHead = 0;
+        }
+
+        uint64_t chosen = 0;
+        if (!overlaps(writeHead, size)) {
+            chosen = writeHead;
+            writeHead += size;
+        } else if (!overlaps(0, size)) {
+            chosen = 0;
+            writeHead = size;
+        } else {
+            chosen = maxLiveEnd;
+            writeHead = maxLiveEnd + size;
+        }
+
+        const uint64_t id = nextSpanId++;
+        liveSpans.push_back({id, chosen, size});
+        liveBytes += size;
+        outSpanId = id;
+        outOffset = chosen;
+        return true;
+    }
+
+    void ReleaseSpan(uint64_t spanId) {
+        if (spanId == 0) return;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        for (size_t i = 0; i < liveSpans.size(); ++i) {
+            if (liveSpans[i].id == spanId) {
+                const uint64_t sz = liveSpans[i].size;
+                liveBytes = (liveBytes >= sz) ? (liveBytes - sz) : 0;
+                liveSpans[i] = liveSpans.back();
+                liveSpans.pop_back();
+                return;
+            }
+        }
+    }
+
+    bool WriteAt(uint64_t offset, const uint8_t* data, size_t size) {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN)) {
+            return false;
+        }
+        return WriteAllToHandle(hFile, data, size);
+    }
+
+    bool ReadAt(uint64_t offset, uint8_t* dst, size_t size) {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN)) {
+            return false;
+        }
+        return ReadAllFromHandle(hFile, dst, size);
+    }
+};
+
+struct RingBuffer::DiskSegment {
+    std::shared_ptr<RingFile> ringFile;
+    uint64_t spanId = 0;
+    uint64_t fileOffset = 0;
+    uint64_t seq = 0;
     int64_t startPts = 0;
     int64_t endPts = 0;
     size_t videoPacketCount = 0;
@@ -111,8 +244,8 @@ struct RingBuffer::DiskSegment {
     CodecInitParams params;
 
     ~DiskSegment() {
-        if (!path.empty()) {
-            DeleteFileW(path.c_str());
+        if (ringFile && spanId != 0) {
+            ringFile->ReleaseSpan(spanId);
         }
     }
 };
@@ -127,20 +260,19 @@ struct RingBuffer::PendingSegment {
     std::vector<std::vector<EncodedAudioPacket>> audioPackets;
 };
 
-bool RingBuffer::WritePendingSegmentToDisk(
-    const PendingSegment& seg,
-    const std::wstring& path,
-    std::vector<uint8_t>& scratch,
-    uint64_t& outFileBytes) {
-    outFileBytes = 0;
+namespace {
 
-    uint32_t audioTotal = 0;
+bool SerializePendingSegment(
+    uint32_t videoCount,
+    uint32_t audioTotal,
+    const std::vector<EncodedPacket>& videoPackets,
+    const std::vector<std::vector<EncodedAudioPacket>>& audioPackets,
+    std::vector<uint8_t>& scratch) {
     size_t totalBytes = sizeof(SegFileHeader);
-    for (const auto& vp : seg.videoPackets) {
+    for (const auto& vp : videoPackets) {
         totalBytes += sizeof(SegVideoRecHeader) + vp.Size();
     }
-    for (const auto& track : seg.audioPackets) {
-        audioTotal += static_cast<uint32_t>(track.size());
+    for (const auto& track : audioPackets) {
         for (const auto& ap : track) {
             totalBytes += sizeof(SegAudioRecHeader) + ap.Size();
         }
@@ -152,12 +284,12 @@ bool RingBuffer::WritePendingSegmentToDisk(
     SegFileHeader fh{};
     fh.magic = kSegMagic;
     fh.version = kSegVersion;
-    fh.videoCount = static_cast<uint32_t>(seg.videoPackets.size());
+    fh.videoCount = videoCount;
     fh.audioTotalCount = audioTotal;
     std::memcpy(dst, &fh, sizeof(fh));
     dst += sizeof(fh);
 
-    for (const auto& vp : seg.videoPackets) {
+    for (const auto& vp : videoPackets) {
         SegVideoRecHeader vh{};
         vh.type = 1;
         vh.isKeyFrame = vp.isKeyFrame ? 1 : 0;
@@ -174,7 +306,7 @@ bool RingBuffer::WritePendingSegmentToDisk(
         }
     }
 
-    for (const auto& track : seg.audioPackets) {
+    for (const auto& track : audioPackets) {
         for (const auto& ap : track) {
             SegAudioRecHeader ah{};
             ah.type = 2;
@@ -193,62 +325,28 @@ bool RingBuffer::WritePendingSegmentToDisk(
             }
         }
     }
-
-    HANDLE h = CreateFileW(
-        path.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    const bool ok = WriteAllToHandle(h, scratch.data(), scratch.size());
-    CloseHandle(h);
-    if (!ok) {
-        DeleteFileW(path.c_str());
-        return false;
-    }
-    outFileBytes = static_cast<uint64_t>(scratch.size());
-    return true;
+    return !scratch.empty();
 }
 
-namespace {
-
-bool ReadDiskSegment(
-    const std::wstring& path,
+template <typename ReadFn>
+bool ReadRingSpan(
+    bool valid,
+    uint64_t diskBytes,
     size_t audioTrackCount,
+    ReadFn&& readFn,
     std::vector<EncodedPacket>& outVids,
     std::vector<std::vector<EncodedAudioPacket>>& outAuds) {
     outVids.clear();
     outAuds.assign(audioTrackCount, {});
 
-    HANDLE h = CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+    if (!valid || diskBytes < sizeof(SegFileHeader) || diskBytes > (512ULL * 1024ULL * 1024ULL)) {
         return false;
     }
 
-    LARGE_INTEGER fileSz{};
-    if (!GetFileSizeEx(h, &fileSz) || fileSz.QuadPart < static_cast<LONGLONG>(sizeof(SegFileHeader)) ||
-        fileSz.QuadPart > (512LL * 1024LL * 1024LL)) {
-        CloseHandle(h);
+    std::vector<uint8_t> raw(static_cast<size_t>(diskBytes));
+    if (!readFn(raw.data(), raw.size())) {
         return false;
     }
-
-    std::vector<uint8_t> raw(static_cast<size_t>(fileSz.QuadPart));
-    const bool readOk = ReadAllFromHandle(h, raw.data(), raw.size());
-    CloseHandle(h);
-    if (!readOk) return false;
 
     SegFileHeader fh{};
     std::memcpy(&fh, raw.data(), sizeof(fh));
@@ -307,20 +405,22 @@ RingBuffer::~RingBuffer() {
 
 void RingBuffer::CleanupStaleDiskCache(const std::wstring& diskCacheDir) {
     if (diskCacheDir.empty()) return;
-    std::wstring pattern = diskCacheDir;
-    if (pattern.back() != L'\\' && pattern.back() != L'/') pattern.push_back(L'\\');
-    const std::wstring baseDir = pattern;
-    pattern += L"zc_seg_*.zcseg";
+    std::wstring baseDir = diskCacheDir;
+    if (baseDir.back() != L'\\' && baseDir.back() != L'/') baseDir.push_back(L'\\');
 
-    WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const std::wstring full = baseDir + fd.cFileName;
-        DeleteFileW(full.c_str());
-    } while (FindNextFileW(hFind, &fd));
-    FindClose(hFind);
+    const wchar_t* patterns[] = { L"zc_ring_*.zcring", L"zc_seg_*.zcseg" };
+    for (const wchar_t* pat : patterns) {
+        std::wstring pattern = baseDir + pat;
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::wstring full = baseDir + fd.cFileName;
+            DeleteFileW(full.c_str());
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
 }
 
 void RingBuffer::SetStorageMode(
@@ -353,11 +453,13 @@ void RingBuffer::StopDiskWriter() {
 void RingBuffer::Shutdown() {
     StopDiskWriter();
     std::deque<std::shared_ptr<DiskSegment>> oldDiskSegs;
+    std::shared_ptr<RingFile> oldRingFile;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         ++m_generation;
         oldDiskSegs = std::move(m_diskSegments);
         m_diskSegments.clear();
+        oldRingFile = std::move(m_ringFile);
         m_inFlightWriteSeg.reset();
         m_diskWriteQueue.clear();
         m_videoQueue.clear();
@@ -368,8 +470,9 @@ void RingBuffer::Shutdown() {
         m_totalDiskBytes = 0;
         m_resetFloorPts = INT64_MIN;
     }
-    // RAII deletes all .zcseg temp files outside m_mutex.
+    // Release spans and close FILE_FLAG_DELETE_ON_CLOSE handle outside m_mutex.
     oldDiskSegs.clear();
+    oldRingFile.reset();
 }
 
 void RingBuffer::FlushPendingDiskWrites() {
@@ -394,11 +497,13 @@ void RingBuffer::DiskWriterLoop() {
     }
     std::vector<uint8_t> scratch;
     scratch.reserve(2 * 1024 * 1024);
+    std::shared_ptr<RingFile> activeRing;
 
     while (true) {
         std::shared_ptr<PendingSegment> seg;
         std::wstring cacheDir;
         uint64_t gen = 0;
+        uint64_t maxDiskBytes = 8192ULL * 1024ULL * 1024ULL;
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             m_diskCv.wait(lock, [&]() { return m_diskStop || !m_diskWriteQueue.empty(); });
@@ -409,11 +514,39 @@ void RingBuffer::DiskWriterLoop() {
             m_inFlightWriteSeg = seg;
             cacheDir = m_diskCacheDir;
             gen = m_generation;
+            maxDiskBytes = m_maxDiskBytes;
         }
 
-        const std::wstring segPath = MakeSegmentPath(cacheDir, gen, seg->seq);
+        if (!activeRing || activeRing->generation != gen) {
+            activeRing = RingFile::Open(MakeRingPath(cacheDir, gen), gen);
+            if (activeRing) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_generation == gen && !m_diskStop) {
+                    m_ringFile = activeRing;
+                }
+            }
+        }
+
+        uint32_t audioTotal = 0;
+        for (const auto& track : seg->audioPackets) {
+            audioTotal += static_cast<uint32_t>(track.size());
+        }
+        bool ok = false;
+        uint64_t spanId = 0;
+        uint64_t fileOffset = 0;
         uint64_t writtenBytes = 0;
-        const bool ok = WritePendingSegmentToDisk(*seg, segPath, scratch, writtenBytes);
+        if (activeRing &&
+            SerializePendingSegment(static_cast<uint32_t>(seg->videoPackets.size()), audioTotal,
+                                    seg->videoPackets, seg->audioPackets, scratch) &&
+            activeRing->AllocateSpan(scratch.size(), maxDiskBytes, spanId, fileOffset)) {
+            if (activeRing->WriteAt(fileOffset, scratch.data(), scratch.size())) {
+                writtenBytes = static_cast<uint64_t>(scratch.size());
+                ok = true;
+            } else {
+                activeRing->ReleaseSpan(spanId);
+                spanId = 0;
+            }
+        }
 
         std::vector<std::shared_ptr<DiskSegment>> toRelease;
         {
@@ -424,8 +557,10 @@ void RingBuffer::DiskWriterLoop() {
 
             if (ok && m_generation == gen && !m_diskStop && seg->endPts > m_resetFloorPts) {
                 auto ds = std::make_shared<DiskSegment>();
+                ds->ringFile = activeRing;
+                ds->spanId = spanId;
+                ds->fileOffset = fileOffset;
                 ds->seq = seg->seq;
-                ds->path = segPath;
                 ds->startPts = seg->startPts;
                 ds->endPts = seg->endPts;
                 ds->videoPacketCount = seg->videoPackets.size();
@@ -433,15 +568,17 @@ void RingBuffer::DiskWriterLoop() {
                 ds->params = seg->params;
                 m_diskSegments.push_back(std::move(ds));
                 m_totalDiskBytes += writtenBytes;
+                spanId = 0; // Ownership transferred to DiskSegment.
                 EvictLocked(toRelease);
             } else {
-                if (ok) {
-                    DeleteFileW(segPath.c_str());
-                } else if (!m_diskWarning) {
+                if (!ok && !m_diskWarning) {
                     m_diskWarning = true;
-                    std::fwprintf(stderr, L"[RingBuffer] Failed writing SSD replay cache segment to %s\n", cacheDir.c_str());
+                    std::fwprintf(stderr, L"[RingBuffer] Failed writing SSD replay ring buffer in %s\n", cacheDir.c_str());
                 }
             }
+        }
+        if (spanId != 0 && activeRing) {
+            activeRing->ReleaseSpan(spanId);
         }
         toRelease.clear();
         // Keep scratch buffer lean so transient bitrate spikes never pin large RAM!
@@ -451,6 +588,7 @@ void RingBuffer::DiskWriterLoop() {
         }
         m_diskIdleCv.notify_all();
     }
+    activeRing.reset();
     if (bgModeOk) {
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
     }
@@ -472,12 +610,14 @@ void RingBuffer::Configure(
     StopDiskWriter();
 
     std::deque<std::shared_ptr<DiskSegment>> oldDiskSegs;
+    std::shared_ptr<RingFile> oldRingFile;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         ++m_generation;
         m_nextSegSeq = 1;
         oldDiskSegs = std::move(m_diskSegments);
         m_diskSegments.clear();
+        oldRingFile = std::move(m_ringFile);
         m_inFlightWriteSeg.reset();
         m_diskWriteQueue.clear();
 
@@ -528,6 +668,7 @@ void RingBuffer::Configure(
         }
     }
     oldDiskSegs.clear();
+    oldRingFile.reset();
 }
 
 bool RingBuffer::HasAnyVideoLocked() const {
@@ -1057,9 +1198,12 @@ ReplaySaveResult RingBuffer::SaveReplay(const std::wstring& path, double maxDura
         std::vector<EncodedPacket> segVids;
         std::vector<std::vector<EncodedAudioPacket>> segAuds;
         for (const auto& ds : diskSegsSnap) {
-            if (!ReadDiskSegment(ds->path, tracksSnap.size(), segVids, segAuds)) {
+            const bool spanValid = (ds && ds->ringFile);
+            if (!ReadRingSpan(spanValid, ds ? ds->diskBytes : 0, tracksSnap.size(),
+                              [&](uint8_t* dst, size_t sz) { return ds->ringFile->ReadAt(ds->fileOffset, dst, sz); },
+                              segVids, segAuds)) {
                 muxer.Finalize();
-                res.error = L"Failed to read SSD replay cache segment";
+                res.error = L"Failed to read SSD replay ring buffer segment";
                 return res;
             }
             if (!writeChunk(segVids, segAuds)) return res;

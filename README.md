@@ -6,7 +6,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 
 ---
 
-## Highlights (v0.7.3)
+## Highlights (v0.7.4)
 
 - **Zero In-Game Latency & 100% Anti-Cheat Safe**
   - Zero DLL injection, zero API hooking, zero kernel drivers (safe for Easy Anti-Cheat, Riot Vanguard, BattlEye, FACEIT).
@@ -15,7 +15,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
   - Ultra-light idle tray footprint: **~7 ms** cold start and **~13 MB** working set (WebView2 created on demand and suspended via `TrySuspend()` when minimized).
 - **Zero-Wear RAM Ring Buffer (Default) + Optional SSD Disk Cache**
   - Holds compressed NVENC replay packets in RAM (`0 MB/hr` SSD writes, `< 1 ms` save snapshots) for up to 20–60 minute replay windows.
-  - Optional coalesced **SSD Disk Cache** (~4 s / 16 MiB sequential `IoPriorityVeryLow` flushes, `< 24 MiB` RAM cap, RAII auto-cleanup) for low-RAM systems or ultra-long buffers.
+  - Optional **Single Circular SSD Ring File** (`FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_SEQUENTIAL_SCAN`, ~2 s / 4 MiB sequential `IoPriorityVeryLow` writes, `< 10 MiB` ring RAM, zero NTFS create/delete churn) for low-RAM systems or ultra-long buffers.
 - **Real-Time AudioWorklet Slow-Motion Studio & Gunshot/SFX Focus**
   - Dedicated Chromium audio-thread **`AudioWorklet`** streaming 48 kHz IEEE Float32 Stereo WAV windows.
   - **Auto Cinema** speed-adaptive DSP: True-Stereo Transient-Locked WSOLA (`0.70×–2.00×`), 8-Tap Lanczos4 Windowed-Sinc + Studio EQ (`0.42×–0.69×`), and a 4-Voice Polyphonic One-Shot Bullet-Time SFX Engine (`0.10×–0.41×`).
@@ -53,7 +53,7 @@ MaxFrame is a native C++20, HLSL Compute Shader, and Edge WebView2 Studio applic
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-.\packaging\build_portable.ps1 -Version 0.7.3
+.\packaging\build_portable.ps1 -Version 0.7.4
 ```
 
 ### Automated Verification Suites
@@ -70,4 +70,4 @@ cmake --build build --parallel
 
 Place an empty `portable.flag` file beside `MaxFrame.exe` to store all settings in `.\Data`, clips in `.\Clips`, and temporary SSD replay cache segments in `.\Data\ReplayCache`.
 
-> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.3.
+> Also includes [packaging/BUILD_REPLICA_PROMPT.txt](packaging/BUILD_REPLICA_PROMPT.txt) — a complete architectural specification prompt for rebuilding MaxFrame v0.7.4.

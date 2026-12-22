@@ -1,11 +1,11 @@
 ================================================================================
-MAXFRAME v0.7.3 — COMPLETE AI REBUILD SPECIFICATION PROMPT
+MAXFRAME v0.7.4 — COMPLETE AI REBUILD SPECIFICATION PROMPT
 ================================================================================
 Copy and paste everything below the line into an AI coding assistant to build
-an exact architectural, functional, and performance replica of MaxFrame v0.7.3.
+an exact architectural, functional, and performance replica of MaxFrame v0.7.4.
 --------------------------------------------------------------------------------
 
-Build **MaxFrame v0.7.3**, a native Windows 10 (2004+) / Windows 11 x64 pure
+Build **MaxFrame v0.7.4**, a native Windows 10 (2004+) / Windows 11 x64 pure
 NVIDIA Hardware Instant Replay, Game Recorder, and Clip Studio application
 written in C++20, HLSL Compute Shaders, and a secure-origin embedded Edge
 WebView2 Studio SPA with a real-time Chromium `AudioWorklet` slow-motion SFX

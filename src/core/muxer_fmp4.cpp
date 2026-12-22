@@ -479,7 +479,7 @@ bool MuxerFmp4::Open(
         FILE_SHARE_READ,
         nullptr,
         CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
         nullptr);
     if (m_file == INVALID_HANDLE_VALUE) {
         return false;
@@ -617,6 +617,17 @@ void MuxerFmp4::WriterLoop() {
     eco.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     eco.StateMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &eco, sizeof(eco));
+    // During live recording (!m_batchWriteMode), lower I/O priority so game asset streaming always wins;
+    // keep SaveReplay batch mode at normal I/O priority so F10 saves finish instantaneously.
+    bool bgModeOk = false;
+    if (!m_batchWriteMode) {
+        bgModeOk = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != FALSE);
+        if (!bgModeOk) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    std::vector<uint8_t> writeBuf;
+    writeBuf.reserve(2 * 1024 * 1024);
     while (true) {
         WriteJob job;
         {
@@ -629,24 +640,45 @@ void MuxerFmp4::WriterLoop() {
         m_writerSpaceCv.notify_one();
         if (m_writeError.load(std::memory_order_acquire)) continue;
 
-        bool ok = WriteAllRaw(job.header.data(), job.header.size());
-        if (ok) {
-            for (const auto& vp : job.videoPayloads) {
-                if (!WriteAllRaw(vp.data(), vp.size())) { ok = false; break; }
+        size_t totalBytes = job.header.size();
+        for (const auto& vp : job.videoPayloads) totalBytes += vp.size();
+        for (const auto& ap : job.audioPayloads) {
+            if (ap) totalBytes += ap->size();
+        }
+        writeBuf.resize(totalBytes);
+        uint8_t* dst = writeBuf.data();
+        if (!job.header.empty()) {
+            std::memcpy(dst, job.header.data(), job.header.size());
+            dst += job.header.size();
+        }
+        for (const auto& vp : job.videoPayloads) {
+            if (!vp.empty()) {
+                std::memcpy(dst, vp.data(), vp.size());
+                dst += vp.size();
             }
         }
-        if (ok) {
-            for (const auto& ap : job.audioPayloads) {
-                if (ap && !ap->empty() && !WriteAllRaw(ap->data(), ap->size())) { ok = false; break; }
+        for (const auto& ap : job.audioPayloads) {
+            if (ap && !ap->empty()) {
+                std::memcpy(dst, ap->data(), ap->size());
+                dst += ap->size();
             }
         }
+
+        const bool ok = WriteAllRaw(writeBuf.data(), writeBuf.size());
         if (ok && job.flushDisk && m_file != INVALID_HANDLE_VALUE) {
             FlushFileBuffers(m_file);
+        }
+        if (writeBuf.capacity() > 8ULL * 1024ULL * 1024ULL) {
+            std::vector<uint8_t>().swap(writeBuf);
+            writeBuf.reserve(2 * 1024 * 1024);
         }
         if (!ok) {
             m_writeError.store(true, std::memory_order_release);
             m_writerSpaceCv.notify_all();
         }
+    }
+    if (bgModeOk) {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
     }
 }
 
@@ -1512,7 +1544,8 @@ bool MuxerFmp4::FlushFragment() {
 
     WriteJob job;
     job.header = std::move(moof.data);
-    job.flushDisk = !m_batchWriteMode;
+    const uint32_t nextFrag = m_fragmentsFlushed.load(std::memory_order_relaxed) + 1u;
+    job.flushDisk = !m_batchWriteMode && ((nextFrag % 8u) == 0u);
     const uint64_t mdatPayloadStart = moofOffset + job.header.size();
     uint64_t cursorOffset = mdatPayloadStart;
     m_moofPositions.push_back(moofOffset);

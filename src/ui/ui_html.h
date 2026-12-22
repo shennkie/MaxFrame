@@ -4,7 +4,7 @@
 
 namespace zerocap {
 
-// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.3 WebView2 shell.
+// Self-contained pure-NVIDIA dark studio SPA for MaxFrame v0.7.4 WebView2 shell.
 // - Zero external CDNs, zero telemetry, zero innerHTML with untrusted data (100% DOM textContent)
 // - Streamlined Studio layout: big video player on the left, calm Clips rail on the right,
 //   unified playback bar + direct one-click Slow-Mo strip, pop-out Trim & Discord/Share drawers
@@ -1925,7 +1925,7 @@ function applyState(m) {
   if (m.captureTargetLabel) setTxt(telTarget, m.captureTargetLabel);
   telTarget.classList.toggle('locked', Boolean(m.windowLocked || (m.activeGame && m.activeGame.length > 0)));
   if (m.activeEncoder) setTxt(telEnc, m.activeEncoder);
-  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.3'));
+  setTxt(telMode, (m.portable ? 'Portable Mode' : 'Installed') + ' • v' + (m.version || '0.7.4'));
   setTxt(btnMicMute, m.micMuted ? 'Unmute Mic (Alt+M)' : 'Mute Mic (Alt+M)');
   if (pttBadge) {
     pttBadge.style.display = m.pttEnabled ? 'inline-block' : 'none';

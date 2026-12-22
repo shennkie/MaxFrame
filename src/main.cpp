@@ -936,7 +936,7 @@ int RunQaSuite(const std::wstring& outDir) {
                 static_cast<unsigned long long>(srt.framesWritten));
             if (!lgOk) allOk = false;
 
-            // [3b] Optional SSD Disk Replay Buffer verification (real 40s AV1 + 2xAAC + chapters + RAII cleanup)
+            // [3b] Optional SSD Disk Replay Buffer verification (single rolling FILE_ATTRIBUTE_TEMPORARY ring + wrap-around + cleanup)
             const uint64_t diskBytesUsed = rbDisk->TotalDiskBytes();
             const uint64_t diskModeRamUsed = rbDisk->TotalRamBytes();
             const std::wstring diskFullPath = outDir + L"\\qa_disk_replay_av1.mp4";
@@ -944,37 +944,52 @@ int RunQaSuite(const std::wstring& outDir) {
             const std::wstring diskTailPath = outDir + L"\\qa_disk_tail10_av1.mp4";
             const auto dsrt = rbDisk->SaveReplay(diskTailPath, 10.0);
             const auto diskChaps = zerocap::ReadMp4Chapters(diskFullPath);
-            rbDisk.reset(); // Must RAII-delete 100% of .zcseg temp files!
 
             auto countSegFiles = [&](const std::wstring& dir) -> size_t {
                 size_t cnt = 0;
-                WIN32_FIND_DATAW fd{};
-                HANDLE hf = FindFirstFileW((dir + L"\\zc_seg_*.zcseg").c_str(), &fd);
-                if (hf != INVALID_HANDLE_VALUE) {
-                    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ++cnt; } while (FindNextFileW(hf, &fd));
-                    FindClose(hf);
+                const wchar_t* pats[] = { L"\\zc_ring_*.zcring", L"\\zc_seg_*.zcseg" };
+                for (const wchar_t* pat : pats) {
+                    WIN32_FIND_DATAW fd{};
+                    HANDLE hf = FindFirstFileW((dir + pat).c_str(), &fd);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ++cnt; } while (FindNextFileW(hf, &fd));
+                        FindClose(hf);
+                    }
                 }
                 return cnt;
             };
+            const size_t activeRingFiles = countSegFiles(diskCacheDir);
+            rbDisk.reset(); // Must close FILE_FLAG_DELETE_ON_CLOSE handle and delete the ring file automatically!
+
             const size_t leftoversAfterDtor = countSegFiles(diskCacheDir);
-            // Also verify CleanupStaleDiskCache removes orphaned crash segments
-            const std::wstring orphanFile = diskCacheDir + L"\\zc_seg_99999_1_00000001.zcseg";
-            HANDLE ho = CreateFileW(orphanFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+            // Also verify CleanupStaleDiskCache removes orphaned ring AND legacy segment files
+            const std::wstring orphanSeg = diskCacheDir + L"\\zc_seg_99999_1_00000001.zcseg";
+            const std::wstring orphanRing = diskCacheDir + L"\\zc_ring_99999_1.zcring";
+            HANDLE ho1 = CreateFileW(orphanSeg.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (ho1 != INVALID_HANDLE_VALUE) CloseHandle(ho1);
+            HANDLE ho2 = CreateFileW(orphanRing.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (ho2 != INVALID_HANDLE_VALUE) CloseHandle(ho2);
             zerocap::RingBuffer::CleanupStaleDiskCache(diskCacheDir);
             const size_t leftoversAfterClean = countSegFiles(diskCacheDir);
             RemoveDirectoryW(diskCacheDir.c_str());
 
-            // Also verify Disk mode window eviction (feed 30s into 10s window -> capped around 10s)
+            // Also verify Disk mode window eviction AND circular wrap-around past 32 MiB soft target
             bool diskEvictOk = false;
+            size_t wrapRingFiles = 0;
+            size_t wrapLeftovers = 0;
+            uint64_t wrapSavedFrames = 0;
             {
                 const std::wstring evDir = outDir + L"\\qa_ssd_evict_tmp";
+                const std::wstring evOut = outDir + L"\\qa_ssd_wrap_check.mp4";
                 zerocap::RingBuffer rbEv;
-                rbEv.SetStorageMode(zerocap::ReplayStorageMode::Disk, evDir, 256ULL * 1024ULL * 1024ULL);
+                rbEv.SetStorageMode(zerocap::ReplayStorageMode::Disk, evDir, 128ULL * 1024ULL * 1024ULL);
                 rbEv.Configure(zerocap::VideoCodec::Av1, 1920, 1080, 60, 1, 10.0, 64ULL * 1024ULL * 1024ULL, false, {}, false, 1000.0f, 0.01f);
-                auto dk = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{0x0A, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00});
-                auto dd = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{0x32, 0x01, 0x00});
-                for (int g = 0; g < 15; ++g) {
+                // 48 GOPs * ~1 MiB each = ~48 MiB written (> 32 MiB wrapTarget) into a 10s rolling window!
+                std::vector<uint8_t> bigKey(1024ULL * 1024ULL, 0x32);
+                bigKey[0] = 0x0A; bigKey[1] = 0x05; bigKey[2] = 0x00; bigKey[3] = 0x00; bigKey[4] = 0x00;
+                auto dk = std::make_shared<const std::vector<uint8_t>>(std::move(bigKey));
+                auto dd = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{0x32, 0x01, 0x00});
+                for (int g = 0; g < 48; ++g) {
                     const int64_t gPts = static_cast<int64_t>(g) * 20000000LL;
                     zerocap::EncodedPacket kp; kp.data = dk; kp.pts100ns = gPts; kp.dts100ns = gPts; kp.duration100ns = 10000000LL; kp.isKeyFrame = true;
                     rbEv.PushVideoPacket(std::move(kp));
@@ -982,26 +997,36 @@ int RunQaSuite(const std::wstring& outDir) {
                     rbEv.PushVideoPacket(std::move(dp));
                 }
                 rbEv.FlushPendingDiskWrites();
+                wrapRingFiles = countSegFiles(evDir);
                 const double evDur = rbEv.BufferedDurationSeconds();
-                diskEvictOk = (evDur >= 7.5 && evDur <= 12.5) && (rbEv.TotalDiskBytes() > 0);
+                const auto wsr = rbEv.SaveReplay(evOut, 0.0);
+                wrapSavedFrames = wsr.framesWritten;
+                diskEvictOk = (evDur >= 7.5 && evDur <= 12.5) && (rbEv.TotalDiskBytes() > 0) &&
+                              (wrapRingFiles == 1) && wsr.ok && wsr.firstFrameIsKey && wsr.framesWritten >= 8;
                 rbEv.Shutdown();
+                wrapLeftovers = countSegFiles(evDir);
                 RemoveDirectoryW(evDir.c_str());
+                DeleteFileW(evOut.c_str());
             }
 
             const bool diskOk = SUCCEEDED(hr) && aacOk && diskEvictOk &&
+                                activeRingFiles == 1 && wrapLeftovers == 0 &&
                                 diskBytesUsed >= (1ULL * 1024ULL * 1024ULL) &&
                                 diskModeRamUsed < (diskBytesUsed / 2) &&
                                 dsr.ok && dsr.firstFrameIsKey && dsr.framesWritten == 2400 && dsr.audioTracks == 2 &&
                                 dsrt.ok && dsrt.firstFrameIsKey && dsrt.framesWritten >= 480 && dsrt.framesWritten <= 900 &&
                                 !diskChaps.empty() && leftoversAfterDtor == 0 && leftoversAfterClean == 0;
-            std::wprintf(L"  [3b] SSD Disk Replay Cache (40s AV1+2xAAC): %s (disk=%.2f MiB, ram=%.2f MiB, frames=%llu, tail=%llu, ch=%zu, leaks=%zu)\n",
+            std::wprintf(L"  [3b] SSD Ring File (40s+Wrap+TempCache)   : %s (ringFiles=%zu/%zu, disk=%.2f MiB, ram=%.2f MiB, frames=%llu, tail=%llu, wrapF=%llu, ch=%zu, leaks=%zu)\n",
                 diskOk ? L"PASS" : L"FAIL",
+                activeRingFiles,
+                wrapRingFiles,
                 static_cast<double>(diskBytesUsed) / (1024.0 * 1024.0),
                 static_cast<double>(diskModeRamUsed) / (1024.0 * 1024.0),
                 static_cast<unsigned long long>(dsr.framesWritten),
                 static_cast<unsigned long long>(dsrt.framesWritten),
+                static_cast<unsigned long long>(wrapSavedFrames),
                 diskChaps.size(),
-                leftoversAfterDtor + leftoversAfterClean);
+                leftoversAfterDtor + leftoversAfterClean + wrapLeftovers);
             if (!diskOk) allOk = false;
 
             // [3c] Variable-FPS / Dropped-Frame A/V Sync + Audio elst Offset Alignment verification

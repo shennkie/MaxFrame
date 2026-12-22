@@ -34,8 +34,9 @@ struct ReplaySaveResult {
 // Zero-copy bounded GOP-aligned circular buffer for Instant Replay.
 // - RAM mode (default): stores encoded packets in DRAM via shared_ptr with zero SSD wear,
 //   <1 ms save snapshots, and automatic <1 GiB low-RAM safety trimming.
-// - Disk mode (optional): stages only the active ~2s GOP in RAM (~5-15 MB) and flushes
-//   completed GOP segments asynchronously to a rotating SSD temp cache (auto-deleted via RAII).
+// - Disk mode (optional): stages only the active ~2s GOP in RAM (~5-10 MB) and writes
+//   completed GOP segments asynchronously into a single circular FILE_ATTRIBUTE_TEMPORARY
+//   ring file (FILE_FLAG_DELETE_ON_CLOSE — zero NTFS create/delete churn & OS-cached writes).
 class RingBuffer {
 public:
     RingBuffer() = default;
@@ -85,18 +86,13 @@ public:
     bool LowRamWarning() const;
     bool DiskWarning() const;
 
-    // Removes orphaned temp segment files (zc_seg_*.zcseg) left behind after a crash/power loss.
+    // Removes orphaned temp ring/segment files (zc_ring_*.zcring & legacy zc_seg_*.zcseg) left behind after a crash/power loss.
     static void CleanupStaleDiskCache(const std::wstring& diskCacheDir);
 
 private:
+    struct RingFile;
     struct DiskSegment;
     struct PendingSegment;
-
-    static bool WritePendingSegmentToDisk(
-        const PendingSegment& seg,
-        const std::wstring& path,
-        std::vector<uint8_t>& scratch,
-        uint64_t& outFileBytes);
 
     void StartDiskWriterLocked();
     void StopDiskWriter();
@@ -140,6 +136,7 @@ private:
     uint64_t m_activeRamBytes = 0;
 
     // Disk mode state (protected by m_mutex)
+    std::shared_ptr<RingFile> m_ringFile;
     std::deque<std::shared_ptr<DiskSegment>> m_diskSegments;
     std::shared_ptr<PendingSegment> m_inFlightWriteSeg;
     std::deque<std::shared_ptr<PendingSegment>> m_diskWriteQueue;
